@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">卡阶</string>
+    <string name="biometric_prompt_title">解锁卡阶</string>
+    <string name="biometric_prompt_subtitle">验证身份以查看本地信用卡账本</string>
+    <string name="lock_use_pin_instead">改用 PIN 码</string>
+    <string name="lock_biometric_unavailable">当前设备无法使用生物识别，请输入本地 PIN 码。</string>
+    <string name="lock_biometric_failed">生物识别未通过，请重试或使用 PIN 码解锁。</string>
+</resources>

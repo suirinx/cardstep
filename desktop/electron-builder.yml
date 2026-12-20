@@ -1,0 +1,43 @@
+appId: io.github.suirinx.cardstep
+productName: CardStep
+copyright: Copyright © 2026 CardStep Contributors
+# NSIS Setup uses LZMA2 maximum compression to trim installer download size;
+# Portable overrides this via `-c.compression=normal` for fast cold extraction.
+compression: maximum
+asar: true
+afterPack: scripts/prune-locales.cjs
+directories:
+  buildResources: resources
+  output: release
+files:
+  - '!**/.vscode/*'
+  - '!src/*'
+  - '!tests/*'
+  - '!scripts/*'
+  - '!node_modules/**/*'
+  - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json,vitest.config.ts,electron.vite.config.ts}'
+  - 'out/**/*'
+  - 'resources/icon.ico'
+  - 'resources/icon.png'
+  - 'THIRD-PARTY-LICENSES.txt'
+win:
+  executableName: CardStep
+  icon: resources/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  differentialPackage: false
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CardStep
+  artifactName: '${productName}-Setup-${version}.${ext}'
+portable:
+  artifactName: '${productName}-${version}-portable.${ext}'

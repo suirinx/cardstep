@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android network_security_config cannot specify RFC1918 CIDR blocks needed for opt-in
+  LAN Wi-Fi Direct sync (http://<lan-ip>:<port>/api/sync/v1/exchange). Trust anchors stay
+  strictly system CAs only, while CardSyncClient enforces fail-closed HTTPS on all WebDAV
+  endpoints and permits cleartext HTTP exclusively to verified private RFC1918 LAN peers.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

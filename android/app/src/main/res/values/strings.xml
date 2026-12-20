@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CardStep</string>
+    <string name="biometric_prompt_title">Unlock CardStep</string>
+    <string name="biometric_prompt_subtitle">Verify your identity to access your local card ledger</string>
+    <string name="lock_use_pin_instead">Use PIN</string>
+    <string name="lock_biometric_unavailable">Biometrics unavailable on this device. Enter your local PIN.</string>
+    <string name="lock_biometric_failed">Biometric check did not succeed. Try again or enter your PIN.</string>
+</resources>

@@ -1,0 +1,17 @@
+# ART Baseline Profile for CardStep Android startup and primary navigation paths.
+Lio/github/suirinx/cardstep/MainActivity;
+HSPLio/github/suirinx/cardstep/MainActivity;->**(**)**
+Lio/github/suirinx/cardstep/MainActivity$*;
+HSPLio/github/suirinx/cardstep/MainActivity$*;->**(**)**
+Lio/github/suirinx/cardstep/ui/CardStepAppKt;
+HSPLio/github/suirinx/cardstep/ui/CardStepAppKt;->**(**)**
+Lio/github/suirinx/cardstep/viewmodel/CardStepAppContainer;
+HSPLio/github/suirinx/cardstep/viewmodel/CardStepAppContainer;->**(**)**
+Lio/github/suirinx/cardstep/viewmodel/CardStepViewModel;
+HSPLio/github/suirinx/cardstep/viewmodel/CardStepViewModel;->**(**)**
+Lio/github/suirinx/cardstep/data/repository/CardStepRepository;
+HSPLio/github/suirinx/cardstep/data/repository/CardStepRepository;->**(**)**
+Lio/github/suirinx/cardstep/domain/CardCycleEngine;
+HSPLio/github/suirinx/cardstep/domain/CardCycleEngine;->**(**)**
+Lio/github/suirinx/cardstep/domain/CardLedgerEngine;
+HSPLio/github/suirinx/cardstep/domain/CardLedgerEngine;->**(**)**

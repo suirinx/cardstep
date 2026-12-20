@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="CardStep">
+  <defs>
+    <linearGradient id="csBgFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#161C20" />
+      <stop offset="100%" stop-color="#0E1214" />
+    </linearGradient>
+    <linearGradient id="csRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#D6B872" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#D6B872" stop-opacity="0.04" />
+    </linearGradient>
+    <linearGradient id="csCardBack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C4A052" />
+      <stop offset="100%" stop-color="#B89242" />
+    </linearGradient>
+    <linearGradient id="csCardMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E0C584" />
+      <stop offset="100%" stop-color="#D6B872" />
+    </linearGradient>
+    <linearGradient id="csCardFront" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F3EBD8" />
+      <stop offset="100%" stop-color="#E9DBB4" />
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian rounded-square surface -->
+  <g id="cs-bg">
+    <rect x="16" y="16" width="992" height="992" rx="224" ry="224" fill="url(#csBgFill)" />
+    <rect x="20" y="20" width="984" height="984" rx="220" ry="220" fill="none" stroke="url(#csRim)" stroke-width="6" />
+  </g>
+
+  <!-- Three stacked offset cards rising like steps (back = highest step) -->
+  <g id="cs-cards" stroke="#0E1214" stroke-width="14" stroke-linejoin="round">
+    <rect x="388" y="276" width="440" height="280" rx="44" ry="44" fill="url(#csCardBack)" />
+    <rect x="292" y="372" width="440" height="280" rx="44" ry="44" fill="url(#csCardMid)" />
+    <rect x="196" y="468" width="440" height="280" rx="44" ry="44" fill="url(#csCardFront)" />
+  </g>
+
+  <!-- Front-card chip and ascending step mark -->
+  <g id="cs-step" fill="none" stroke="#B89242" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="244" y="516" width="88" height="66" rx="14" ry="14" fill="#B89242" stroke="none" />
+    <path d="M 420 700 H 476 V 660 H 532 V 620 H 588" />
+  </g>
+</svg>

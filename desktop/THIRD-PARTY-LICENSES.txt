@@ -1,0 +1,14 @@
+CardStep Desktop — Third-Party Open Source Licenses
+===================================================
+
+This distribution bundles or is built with the following open-source software:
+
+1. Electron (MIT License) — https://github.com/electron/electron
+2. Chromium & Node.js (BSD-3-Clause / MIT Licenses)
+3. React & React DOM (MIT License) — https://github.com/facebook/react
+4. Lucide React (ISC License) — https://github.com/lucide-icons/lucide
+5. Tailwind CSS (MIT License) — https://github.com/tailwindlabs/tailwindcss
+6. Zustand (MIT License) — https://github.com/pmndrs/zustand
+7. Zod (MIT License) — https://github.com/colinhacks/zod
+
+Full license texts are available from each upstream repository.

@@ -1,0 +1,46 @@
+{
+  "name": "cardstep",
+  "productName": "CardStep",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "author": "CardStep Contributors",
+  "description": "卡阶 · CardStep — Local-first credit card billing, grace-period and repayment companion",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "icon:generate": "node scripts/generate-icon.mjs",
+    "pack:dir": "npm run build && electron-builder --win --dir",
+    "dist:win": "npm run build && electron-builder --win nsis --x64 && electron-builder --win portable --x64 --prepackaged release/win-unpacked -c.compression=normal",
+    "smoke:packaged": "node scripts/smoke-packaged-electron.mjs",
+    "test:e2e:packaged": "node scripts/e2e-packaged-electron.mjs"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electron/fuses": "^1.8.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "45.7.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "lucide-react": "^1.89.0",
+    "playwright-core": "^1.66.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2",
+    "zustand": "^5.1.0"
+  }
+}
