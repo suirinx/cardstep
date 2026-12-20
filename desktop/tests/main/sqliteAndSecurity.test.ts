@@ -560,6 +560,8 @@ describe('DeviceLockStore, SecurityGuard, Privacy Notifications & UpdateService'
       updatesDir: dir,
       currentVersion: '1.0.0',
       installKind: 'installer',
+      platform: 'win32',
+      arch: 'x64',
       openPath: async () => undefined,
       showItemInFolder: () => undefined,
       openExternal: async () => undefined
