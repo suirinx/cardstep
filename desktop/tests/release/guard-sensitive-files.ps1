@@ -18,6 +18,7 @@ foreach ($item in $blocked) {
 $allowed = @(
     'desktop/src/main/backup/csbackup.ts', 'desktop/src/main/sync/encryption.ts', 'desktop/src/main/db/schema-v1.sql',
     'desktop/tests/main/db-safety.test.ts', 'desktop/resources/icon.png', 'desktop/resources/icon.ico',
+    'desktop/resources/icon.icns', 'desktop/build/entitlements.mac.plist',
     'docs/CARDSTEP_V1_CONTRACT.md', 'docs/assets/cardstep-master.svg', 'PRIVACY.md',
     'android/app/src/main/kotlin/io/github/suirinx/cardstep/sync/SyncConfigStore.kt',
     'android/gradle/libs.versions.toml', 'desktop/package-lock.json'
@@ -26,22 +27,35 @@ foreach ($item in $allowed) {
     if (Test-CardStepSensitivePath -Path $item) { throw "Guard rejected $item" }
 }
 
-# Require the workflows to invoke the scanner after checkout and before any dependency install.
+# Verify the shared composite guard action runs both scripts in order.
+$guardActionPath = Join-Path $PSScriptRoot '../../../.github/actions/cardstep-guards/action.yml'
+if (!(Test-Path -LiteralPath $guardActionPath)) {
+    throw "Missing composite guard action: $guardActionPath"
+}
+$actionYaml = Get-Content -Raw -LiteralPath $guardActionPath
+$actionScan = $actionYaml.IndexOf('run: ./desktop/scripts/guard-sensitive-files.ps1')
+$actionTest = $actionYaml.IndexOf('run: ./desktop/tests/release/guard-sensitive-files.ps1')
+if ($actionScan -lt 0 -or $actionTest -le $actionScan) {
+    throw 'cardstep-guards composite action must run guard-sensitive-files.ps1 before its test script.'
+}
+
+# Require ci & release workflows to invoke ./.github/actions/cardstep-guards after checkout and before npm ci.
 foreach ($workflow in 'ci', 'release') {
     $yaml = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "../../../.github/workflows/$workflow.yml")
     $checkout = $yaml.IndexOf('uses: actions/checkout@')
-    $scan = $yaml.IndexOf('run: ./desktop/scripts/guard-sensitive-files.ps1')
-    $test = $yaml.IndexOf('run: ./desktop/tests/release/guard-sensitive-files.ps1')
+    $guards = $yaml.IndexOf('uses: ./.github/actions/cardstep-guards')
     $install = $yaml.IndexOf('run: npm ci')
-    if ($checkout -lt 0 -or $scan -le $checkout -or $test -le $scan -or $install -le $test) {
-        throw "$workflow must guard tracked files after checkout and before npm ci."
+    if ($checkout -lt 0 -or $guards -le $checkout -or $install -le $guards) {
+        throw "$workflow must invoke ./.github/actions/cardstep-guards after checkout and before npm ci."
     }
 }
+
 $androidYaml = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../../.github/workflows/android-ci.yml')
 $androidCheckout = $androidYaml.IndexOf('uses: actions/checkout@')
-$androidScan = $androidYaml.IndexOf('run: ./desktop/scripts/guard-sensitive-files.ps1')
+$androidGuards = $androidYaml.IndexOf('uses: ./.github/actions/cardstep-guards')
 $androidGradle = $androidYaml.IndexOf('./gradlew')
-if ($androidCheckout -lt 0 -or $androidScan -le $androidCheckout -or $androidGradle -le $androidScan) {
-    throw 'android-ci must guard tracked files after checkout and before Gradle runs.'
+if ($androidCheckout -lt 0 -or $androidGuards -le $androidCheckout -or $androidGradle -le $androidGuards) {
+    throw 'android-ci must invoke ./.github/actions/cardstep-guards after checkout and before Gradle runs.'
 }
-Write-Output "Sensitive-file tests passed ($($blocked.Count) blocked, $($allowed.Count) allowed, 3 workflows)."
+
+Write-Output "Sensitive-file tests passed ($($blocked.Count) blocked, $($allowed.Count) allowed, composite action + 3 workflows)."

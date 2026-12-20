@@ -1,9 +1,12 @@
 package io.github.suirinx.cardstep.viewmodel
 
+import android.net.Uri
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
+import io.github.suirinx.cardstep.crypto.CardBackupCrypto
 import io.github.suirinx.cardstep.data.model.CardStatement
 import io.github.suirinx.cardstep.data.model.CardTransaction
 import io.github.suirinx.cardstep.data.model.CreditCard
@@ -23,10 +26,17 @@ import io.github.suirinx.cardstep.domain.InstallmentProgress
 import io.github.suirinx.cardstep.domain.MonthlySpend
 import io.github.suirinx.cardstep.domain.OverpaymentException
 import io.github.suirinx.cardstep.domain.PortfolioTotals
+import io.github.suirinx.cardstep.domain.PrivacyFormatters
 import io.github.suirinx.cardstep.notifications.CardReminderEngine
 import io.github.suirinx.cardstep.notifications.CardReminderItem
 import io.github.suirinx.cardstep.security.PinUnlockResult
+import io.github.suirinx.cardstep.sync.CardSyncClient
 import io.github.suirinx.cardstep.sync.LanPairingTarget
+import io.github.suirinx.cardstep.sync.SyncErrorFormatter
+import io.github.suirinx.cardstep.sync.SyncOutcome
+import io.github.suirinx.cardstep.sync.SyncOverwriteDirection
+import io.github.suirinx.cardstep.sync.SyncOverwritePreview
+import io.github.suirinx.cardstep.sync.SyncTransport
 import io.github.suirinx.cardstep.update.CardReleaseInfo
 import io.github.suirinx.cardstep.update.CardReleaseUpdates
 import io.github.suirinx.cardstep.update.CardUpdateAsset
@@ -74,15 +84,49 @@ data class AsyncActionFeedback(
     val isError: Boolean = false,
 )
 
+data class SyncOverwriteUiState(
+    val loadingPreview: Boolean = false,
+    val executing: Boolean = false,
+    val pendingPreview: SyncOverwritePreview? = null,
+)
+
 class CardStepViewModel(
     private val container: CardStepAppContainer,
 ) : ViewModel() {
+
+    private sealed interface PendingOverwriteOperation {
+        data class Cloud(
+            val uri: Uri,
+            val label: String,
+            val passphrase: String,
+            val direction: SyncOverwriteDirection,
+        ) : PendingOverwriteOperation
+
+        data class WebDav(
+            val baseUrl: String,
+            val username: String,
+            val password: String,
+            val passphrase: String,
+            val direction: SyncOverwriteDirection,
+        ) : PendingOverwriteOperation
+
+        data class Lan(
+            val target: LanPairingTarget,
+            val direction: SyncOverwriteDirection,
+        ) : PendingOverwriteOperation
+    }
 
     private val _feedback = MutableStateFlow(AsyncActionFeedback())
     val feedback: StateFlow<AsyncActionFeedback> = _feedback.asStateFlow()
 
     private val _updateState = MutableStateFlow(UpdateUiState())
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    private val _syncOverwriteState = MutableStateFlow(SyncOverwriteUiState())
+    val syncOverwriteState: StateFlow<SyncOverwriteUiState> = _syncOverwriteState.asStateFlow()
+
+    @Volatile
+    private var pendingOperation: PendingOverwriteOperation? = null
 
     val uiState: StateFlow<CardStepUiState> = combine(
         container.repository.snapshot,
@@ -151,7 +195,7 @@ class CardStepViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { container.repository.upsertCard(card) }
                 .onSuccess { postSuccess("已保存卡片", "Card saved") }
-                .onFailure { postError("保存卡片失败：${it.message}", "Failed to save card: ${it.message}") }
+                .onFailure { postError("保存卡片失败，请检查必填字段", "Failed to save card") }
         }
     }
 
@@ -190,7 +234,7 @@ class CardStepViewModel(
                         "Repayment exceeds remaining statement balance (overpayment blocked)",
                     )
                 } else {
-                    postError("记录失败：${err.message}", "Failed: ${err.message}")
+                    postError("记录流水失败，请检查输入", "Failed to record transaction")
                 }
             }
             onResult(res)
@@ -201,7 +245,7 @@ class CardStepViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { container.repository.reverseTransaction(txId) }
                 .onSuccess { postSuccess("已生成不可变冲正记录", "Reversal recorded") }
-                .onFailure { postError("冲正失败：${it.message}", "Reversal failed: ${it.message}") }
+                .onFailure { postError("无法冲正该笔流水（可能已冲正或本身为冲正记录）", "Unable to reverse this transaction") }
         }
     }
 
@@ -216,7 +260,7 @@ class CardStepViewModel(
                             "Statement total cannot be lower than already paid amount",
                         )
                     } else {
-                        postError("保存账单失败：${err.message}", "Failed to save statement: ${err.message}")
+                        postError("保存账单失败，请检查账单日期与金额", "Failed to save statement")
                     }
                 }
         }
@@ -236,7 +280,7 @@ class CardStepViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { container.repository.upsertInstallment(plan) }
                 .onSuccess { postSuccess("已保存分期计划", "Installment saved") }
-                .onFailure { postError("保存分期失败：${it.message}", "Failed to save installment") }
+                .onFailure { postError("保存分期失败，请检查分期参数", "Failed to save installment") }
         }
     }
 
@@ -397,6 +441,13 @@ class CardStepViewModel(
     // ---- Backup (.csbackup) & Recovery ------------------------------------------------------
 
     fun exportBackup(passphrase: String, openOutput: () -> OutputStream?) {
+        if (passphrase.length < CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            postError(
+                "备份加密口令至少需要 ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} 位字符",
+                "Backup passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters",
+            )
+            return
+        }
         _feedback.value = AsyncActionFeedback(busy = true)
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
@@ -407,8 +458,8 @@ class CardStepViewModel(
             }
             res.onSuccess {
                 postSuccess("加密备份已导出 (.csbackup)", "Encrypted backup exported (.csbackup)")
-            }.onFailure { err ->
-                postError("备份导出失败：${err.message}", "Backup export failed: ${err.message}")
+            }.onFailure {
+                postError("备份导出失败，请检查目标存储权限或剩余空间", "Backup export failed; check storage access and retry")
             }
         }
     }
@@ -424,8 +475,8 @@ class CardStepViewModel(
             }
             res.onSuccess {
                 postSuccess("备份校验通过并已恢复", "Backup verified and restored")
-            }.onFailure { err ->
-                postError("恢复失败：口令错误或文件已损坏", "Restore failed: wrong passphrase or invalid backup (${err.message})")
+            }.onFailure {
+                postError("恢复失败：口令错误或备份文件已损坏", "Restore failed: wrong passphrase or invalid backup")
             }
         }
     }
@@ -442,9 +493,122 @@ class CardStepViewModel(
         }
     }
 
-    // ---- Encrypted Sync (WebDAV & LAN) ------------------------------------------------------
+    // ---- Encrypted Direct Overwrite Sync (Cloud Drive SAF, WebDAV & LAN) --------------------
+
+    fun saveCloudSyncConfig(
+        uri: String,
+        label: String,
+        isTree: Boolean,
+        providerHint: String,
+        passphrase: String?,
+    ) {
+        if (!passphrase.isNullOrEmpty() && passphrase.length < CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            postError(
+                "端到端同步口令至少需要 ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} 位字符",
+                "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters",
+            )
+            return
+        }
+        val res = container.preferencesRepo.saveCloudSyncConfig(
+            uri = uri,
+            label = label,
+            isTree = isTree,
+            providerHint = providerHint,
+            syncPassphrase = passphrase,
+        )
+        if (res.isSuccess) {
+            postSuccess("已绑定云盘同步位置", "Cloud sync location bound")
+        } else {
+            postError("保存云盘配置失败：设备密钥库不可用", "Failed to save encrypted cloud settings")
+        }
+    }
+
+    fun saveCloudSyncPassphrase(passphrase: String) {
+        if (passphrase.length < CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            postError(
+                "口令至少需要 ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} 位字符",
+                "Passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters",
+            )
+            return
+        }
+        val res = container.preferencesRepo.saveCloudSyncPassphrase(passphrase)
+        if (res.isSuccess) {
+            postSuccess("云盘端到端同步口令已加密保存", "Cloud sync passphrase saved securely")
+        } else {
+            postError("保存口令失败：设备密钥库不可用", "Failed to save encrypted sync passphrase")
+        }
+    }
+
+    fun clearCloudSyncConfig() {
+        container.preferencesRepo.clearCloudSyncConfig()
+        cancelPendingOverwrite()
+        postSuccess("已解绑云盘同步位置", "Cloud sync binding cleared")
+    }
+
+    fun requestCloudOverwritePreview(
+        direction: SyncOverwriteDirection,
+        passphraseOverride: String? = null,
+    ) {
+        val prefs = container.preferencesRepo.preferences.value
+        if (prefs.cloudSyncUri.isBlank()) {
+            postError("请先绑定 Google Drive / OneDrive / iCloud Drive 同步文件或目录", "Bind a Cloud Drive sync file or folder first")
+            return
+        }
+        val phrase = passphraseOverride?.takeIf { it.isNotEmpty() }
+            ?: container.preferencesRepo.loadCloudSyncPassphrase().orEmpty()
+        if (phrase.length < CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            postError(
+                "请先设置至少 ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} 位的端到端同步口令",
+                "Set an E2E sync passphrase (min ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} chars) first",
+            )
+            return
+        }
+        val uri = prefs.cloudSyncUri.toUri()
+        val label = prefs.cloudSyncLabel.ifBlank { CardSyncClient.SYNC_OBJECT_NAME }
+
+        _syncOverwriteState.value = SyncOverwriteUiState(loadingPreview = true)
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    container.syncClient.previewCloudOverwrite(
+                        context = container.appContext,
+                        repository = container.repository,
+                        uri = uri,
+                        syncPassphrase = phrase,
+                        direction = direction,
+                        targetLabel = label,
+                    )
+                }
+            }
+            res.onSuccess { preview ->
+                pendingOperation = PendingOverwriteOperation.Cloud(
+                    uri = uri,
+                    label = label,
+                    passphrase = phrase,
+                    direction = direction,
+                )
+                _syncOverwriteState.value = SyncOverwriteUiState(
+                    loadingPreview = false,
+                    executing = false,
+                    pendingPreview = preview,
+                )
+            }.onFailure { err ->
+                pendingOperation = null
+                _syncOverwriteState.value = SyncOverwriteUiState()
+                val (zhErr, enErr) = SyncErrorFormatter.formatPair(err)
+                postError("云盘预览失败：$zhErr", "Cloud preview failed: $enErr")
+            }
+        }
+    }
 
     fun saveWebDavConfig(url: String, username: String, password: String?, passphrase: String?) {
+        if (!passphrase.isNullOrEmpty() && passphrase.length < CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            postError(
+                "端到端同步口令至少需要 ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} 位字符",
+                "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters",
+            )
+            return
+        }
         val res = container.preferencesRepo.saveWebDavConfig(url, username, password, passphrase)
         if (res.isSuccess) {
             postSuccess("WebDAV 配置已加密保存", "WebDAV settings saved securely")
@@ -455,67 +619,186 @@ class CardStepViewModel(
 
     fun clearWebDavConfig() {
         container.preferencesRepo.clearWebDavConfig()
+        cancelPendingOverwrite()
         postSuccess("已清除 WebDAV 配置", "WebDAV configuration cleared")
     }
 
-    fun runWebDavSync() {
+    fun requestWebDavOverwritePreview(direction: SyncOverwriteDirection) {
         val prefs = container.preferencesRepo.preferences.value
         val pass = container.preferencesRepo.loadWebDavPassword().orEmpty()
         val phrase = container.preferencesRepo.loadSyncPassphrase().orEmpty()
-        if (prefs.webDavUrl.isBlank() || phrase.isBlank()) {
-            postError("请先填写 WebDAV 地址与端到端同步口令", "Configure WebDAV URL and sync passphrase first")
+        if (prefs.webDavUrl.isBlank() || phrase.length < CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            postError(
+                "请先填写 WebDAV 地址与至少 ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} 位端到端同步口令",
+                "Configure WebDAV URL and an E2E sync passphrase (min ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} chars) first",
+            )
             return
         }
-        _feedback.value = AsyncActionFeedback(busy = true)
+        _syncOverwriteState.value = SyncOverwriteUiState(loadingPreview = true)
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    container.syncClient.syncWebDav(
+                    container.syncClient.previewWebDavOverwrite(
                         repository = container.repository,
-                        deviceId = prefs.deviceId,
                         baseUrl = prefs.webDavUrl,
                         username = prefs.webDavUsername,
                         password = pass,
                         syncPassphrase = phrase,
+                        direction = direction,
                     )
                 }
             }
-            res.onSuccess { outcome ->
-                container.preferencesRepo.recordSyncOutcome("OK")
-                postSuccess(
-                    "WebDAV 同步完成（${outcome.cardsCount} 张卡，${outcome.transactionsCount} 条流水）",
-                    "WebDAV sync complete (${outcome.cardsCount} cards, ${outcome.transactionsCount} tx)",
+            res.onSuccess { preview ->
+                pendingOperation = PendingOverwriteOperation.WebDav(
+                    baseUrl = prefs.webDavUrl,
+                    username = prefs.webDavUsername,
+                    password = pass,
+                    passphrase = phrase,
+                    direction = direction,
+                )
+                _syncOverwriteState.value = SyncOverwriteUiState(
+                    loadingPreview = false,
+                    executing = false,
+                    pendingPreview = preview,
                 )
             }.onFailure { err ->
-                container.preferencesRepo.recordSyncOutcome("ERR: ${err.message}")
-                postError("WebDAV 同步失败：${err.message}", "WebDAV sync failed: ${err.message}")
+                pendingOperation = null
+                _syncOverwriteState.value = SyncOverwriteUiState()
+                val (zhErr, enErr) = SyncErrorFormatter.formatPair(err)
+                postError("WebDAV 预览失败：$zhErr", "WebDAV preview failed: $enErr")
             }
         }
     }
 
-    fun runLanSync(host: String, port: Int, code: String) {
-        val prefs = container.preferencesRepo.preferences.value
-        _feedback.value = AsyncActionFeedback(busy = true)
+    fun requestLanOverwritePreview(
+        host: String,
+        port: Int,
+        code: String,
+        direction: SyncOverwriteDirection,
+    ) {
+        val target = LanPairingTarget(host.trim(), port, code.trim(), direction)
+        _syncOverwriteState.value = SyncOverwriteUiState(loadingPreview = true)
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    container.syncClient.exchangeLan(
+                    container.syncClient.previewLanOverwrite(
                         repository = container.repository,
-                        deviceId = prefs.deviceId,
-                        target = LanPairingTarget(host.trim(), port, code.trim()),
+                        target = target,
+                        direction = direction,
                     )
                 }
             }
-            res.onSuccess { outcome ->
-                container.preferencesRepo.recordSyncOutcome("LAN_OK")
-                postSuccess(
-                    "局域网同步完成（${outcome.cardsCount} 张卡，${outcome.transactionsCount} 条流水）",
-                    "LAN sync complete (${outcome.cardsCount} cards, ${outcome.transactionsCount} tx)",
+            res.onSuccess { preview ->
+                pendingOperation = PendingOverwriteOperation.Lan(
+                    target = target,
+                    direction = direction,
+                )
+                _syncOverwriteState.value = SyncOverwriteUiState(
+                    loadingPreview = false,
+                    executing = false,
+                    pendingPreview = preview,
                 )
             }.onFailure { err ->
-                container.preferencesRepo.recordSyncOutcome("LAN_ERR")
-                postError("局域网同步失败：${err.message}", "LAN sync failed: ${err.message}")
+                pendingOperation = null
+                _syncOverwriteState.value = SyncOverwriteUiState()
+                val (zhErr, enErr) = SyncErrorFormatter.formatPair(err)
+                postError("局域网参数校验失败：$zhErr", "LAN target invalid: $enErr")
             }
+        }
+    }
+
+    fun cancelPendingOverwrite() {
+        pendingOperation = null
+        _syncOverwriteState.value = SyncOverwriteUiState()
+    }
+
+    /**
+     * Executes the pending direct-overwrite operation ONLY when [confirmedOverwrite] is `true`.
+     * Fail-closed: throws `CardSyncException("OVERWRITE_CONFIRMATION_REQUIRED", ...)` synchronously
+     * if [confirmedOverwrite] is `false`.
+     */
+    fun confirmPendingOverwrite(confirmedOverwrite: Boolean) {
+        CardSyncClient.requireConfirmedOverwrite(confirmedOverwrite)
+        val op = pendingOperation ?: return
+        val preview = _syncOverwriteState.value.pendingPreview
+        val deviceId = container.preferencesRepo.preferences.value.deviceId
+
+        _syncOverwriteState.value = _syncOverwriteState.value.copy(executing = true)
+        _feedback.value = AsyncActionFeedback(busy = true)
+
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    when (op) {
+                        is PendingOverwriteOperation.Cloud -> container.syncClient.executeCloudOverwrite(
+                            context = container.appContext,
+                            repository = container.repository,
+                            deviceId = deviceId,
+                            uri = op.uri,
+                            syncPassphrase = op.passphrase,
+                            direction = op.direction,
+                            confirmedOverwrite = true,
+                            targetLabel = op.label,
+                        )
+                        is PendingOverwriteOperation.WebDav -> container.syncClient.executeWebDavOverwrite(
+                            repository = container.repository,
+                            deviceId = deviceId,
+                            baseUrl = op.baseUrl,
+                            username = op.username,
+                            password = op.password,
+                            syncPassphrase = op.passphrase,
+                            direction = op.direction,
+                            confirmedOverwrite = true,
+                        )
+                        is PendingOverwriteOperation.Lan -> container.syncClient.executeLanOverwrite(
+                            repository = container.repository,
+                            deviceId = deviceId,
+                            target = op.target,
+                            direction = op.direction,
+                            confirmedOverwrite = true,
+                        )
+                    }
+                }
+            }
+            pendingOperation = null
+            _syncOverwriteState.value = SyncOverwriteUiState()
+            res.onSuccess { outcome ->
+                val transport = preview?.transport ?: when (op) {
+                    is PendingOverwriteOperation.Cloud -> SyncTransport.CLOUD_DRIVE
+                    is PendingOverwriteOperation.WebDav -> SyncTransport.WEBDAV
+                    is PendingOverwriteOperation.Lan -> SyncTransport.LAN
+                }
+                recordAndAnnounceOverwriteSuccess(transport, outcome)
+            }.onFailure { err ->
+                val errCode = SyncErrorFormatter.errorCodeOf(err)
+                container.preferencesRepo.recordSyncOutcome("ERR:$errCode")
+                val (zhErr, enErr) = SyncErrorFormatter.formatPair(err)
+                postError("覆盖同步失败：$zhErr", "Overwrite sync failed: $enErr")
+            }
+        }
+    }
+
+    private fun recordAndAnnounceOverwriteSuccess(transport: SyncTransport, outcome: SyncOutcome) {
+        val tag = when (transport) {
+            SyncTransport.CLOUD_DRIVE -> "CLOUD_${outcome.direction.name}_OK"
+            SyncTransport.WEBDAV -> "WEBDAV_${outcome.direction.name}_OK"
+            SyncTransport.LAN -> "LAN_${outcome.direction.name}_OK"
+        }
+        container.preferencesRepo.recordSyncOutcome(tag)
+        val masked = container.preferencesRepo.preferences.value.privacyMasked
+        val cardsLabel = PrivacyFormatters.count(outcome.cardsCount.toLong(), masked)
+        val txLabel = PrivacyFormatters.count(outcome.transactionsCount.toLong(), masked)
+        val isPull = outcome.direction == SyncOverwriteDirection.PULL_OVERWRITE
+        if (isPull) {
+            postSuccess(
+                "已保存本地备份并拉取覆盖本机（$cardsLabel 张卡，$txLabel 条流水）",
+                "Local backup saved & pull overwrite complete ($cardsLabel cards, $txLabel tx)",
+            )
+        } else {
+            postSuccess(
+                "已直接覆盖上传至远端（$cardsLabel 张卡，$txLabel 条流水）",
+                "Push overwrite complete ($cardsLabel cards, $txLabel tx)",
+            )
         }
     }
 
@@ -532,10 +815,10 @@ class CardStepViewModel(
                     releaseInfo = info,
                     error = null,
                 )
-            }.onFailure { err ->
+            }.onFailure {
                 _updateState.value = _updateState.value.copy(
                     checking = false,
-                    error = err.message ?: "Network error",
+                    error = if (isZh()) "检查更新失败，请检查网络连接后重试" else "Unable to check for updates; check your network and retry",
                 )
             }
         }
@@ -563,10 +846,10 @@ class CardStepViewModel(
                     error = null,
                 )
                 onReady(file)
-            }.onFailure { err ->
+            }.onFailure {
                 _updateState.value = _updateState.value.copy(
                     downloading = false,
-                    error = err.message ?: "Download verification failed",
+                    error = if (isZh()) "下载或 SHA-256 完整性校验失败，请重试" else "Download or SHA-256 verification failed",
                 )
             }
         }

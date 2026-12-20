@@ -1,9 +1,12 @@
 'use strict'
 
+const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 
-const KEEP_LOCALE_PAKS = new Set(['en-US.pak', 'zh-CN.pak', 'zh-TW.pak'])
+const KEEP_LOCALE_PAKS = new Set(['en-US.pak', 'zh-CN.pak'])
+const KEEP_MAC_LPROJS = new Set(['en.lproj', 'en_US.lproj', 'zh_CN.lproj', 'zh-Hans.lproj', 'Base.lproj'])
+const MAC_ENTITLEMENTS_PATH = path.resolve(__dirname, '..', 'build', 'entitlements.mac.plist')
 
 /**
  * Electron fuse hardening applied to the packaged executable (all 5 are required and read back).
@@ -21,11 +24,28 @@ const DESIRED_FUSES = Object.freeze({
   OnlyLoadAppFromAsar: true
 })
 
-function pruneLocales(appOutDir) {
+function directorySizeBytes(dirPath) {
+  let total = 0
+  const stack = [dirPath]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) {
+        stack.push(full)
+      } else if (entry.isFile()) {
+        total += fs.statSync(full).size
+      }
+    }
+  }
+  return total
+}
+
+function pruneWindowsLocales(appOutDir) {
   const localesDir = path.join(appOutDir, 'locales')
   if (!fs.existsSync(localesDir)) {
     console.log('[prune-locales] Skipped: locales directory not found')
-    return
+    return { removedCount: 0, removedBytes: 0, keptFiles: [] }
   }
 
   const entries = fs.readdirSync(localesDir, { withFileTypes: true })
@@ -58,6 +78,99 @@ function pruneLocales(appOutDir) {
   console.log(
     `[prune-locales] Removed ${removedCount} unused locale packs (${savedMiB} MiB saved); kept: ${keptFiles.sort().join(', ')}`
   )
+  return { removedCount, removedBytes, keptFiles: keptFiles.sort() }
+}
+
+function resolveMacAppBundlePath(context) {
+  const appOutDir = context.appOutDir
+  const packager = context.packager || {}
+  const appInfo = packager.appInfo || {}
+  const productFilename = appInfo.productFilename || 'CardStep'
+  const direct = path.join(appOutDir, `${productFilename}.app`)
+  if (fs.existsSync(direct)) {
+    return direct
+  }
+  if (fs.existsSync(appOutDir)) {
+    for (const entry of fs.readdirSync(appOutDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name.endsWith('.app')) {
+        return path.join(appOutDir, entry.name)
+      }
+    }
+  }
+  return null
+}
+
+function pruneMacLprojDir(resourcesDir, requireEnAndZh) {
+  if (!fs.existsSync(resourcesDir)) {
+    return { exists: false, removedCount: 0, removedBytes: 0, kept: [] }
+  }
+
+  const entries = fs.readdirSync(resourcesDir, { withFileTypes: true })
+  let removedCount = 0
+  let removedBytes = 0
+  const kept = []
+  let sawAnyLproj = false
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.endsWith('.lproj')) {
+      continue
+    }
+    sawAnyLproj = true
+    const fullPath = path.join(resourcesDir, entry.name)
+    if (KEEP_MAC_LPROJS.has(entry.name)) {
+      kept.push(entry.name)
+      continue
+    }
+    removedBytes += directorySizeBytes(fullPath)
+    fs.rmSync(fullPath, { recursive: true, force: true })
+    removedCount += 1
+  }
+
+  if (requireEnAndZh && sawAnyLproj) {
+    const hasEn = kept.includes('en.lproj') || kept.includes('en_US.lproj')
+    const hasZh = kept.includes('zh_CN.lproj') || kept.includes('zh-Hans.lproj')
+    if (!hasEn || !hasZh) {
+      throw new Error(
+        `[prune-locales] Expected en and zh-CN .lproj directories missing in ${resourcesDir}; kept: ${kept.join(', ')}`
+      )
+    }
+  }
+
+  return { exists: true, removedCount, removedBytes, kept: kept.sort() }
+}
+
+function pruneMacLocales(context) {
+  const appBundlePath = typeof context === 'string' ? context : resolveMacAppBundlePath(context)
+  if (!appBundlePath || !fs.existsSync(appBundlePath)) {
+    throw new Error('[prune-locales] macOS .app bundle not found in appOutDir')
+  }
+
+  const frameworkResourcesDir = path.join(
+    appBundlePath,
+    'Contents',
+    'Frameworks',
+    'Electron Framework.framework',
+    'Versions',
+    'A',
+    'Resources'
+  )
+  const appResourcesDir = path.join(appBundlePath, 'Contents', 'Resources')
+
+  const fwResult = pruneMacLprojDir(frameworkResourcesDir, true)
+  const appResult = pruneMacLprojDir(appResourcesDir, false)
+
+  if (!fwResult.exists && !appResult.exists) {
+    throw new Error(`[prune-locales] Neither Electron Framework nor App Resources found in ${appBundlePath}`)
+  }
+
+  const removedCount = fwResult.removedCount + appResult.removedCount
+  const removedBytes = fwResult.removedBytes + appResult.removedBytes
+  const savedMiB = (removedBytes / (1024 * 1024)).toFixed(2)
+  console.log(
+    `[prune-locales] macOS removed ${removedCount} unused .lproj directories (${savedMiB} MiB saved); ` +
+      `framework kept: [${fwResult.kept.join(', ')}], app kept: [${appResult.kept.join(', ')}]`
+  )
+  return { removedCount, removedBytes, frameworkKept: fwResult.kept, appKept: appResult.kept }
 }
 
 function loadFusesModule() {
@@ -79,14 +192,36 @@ function resolveElectronBinaryPath(context) {
     (packager.config && packager.config.executableName) ||
     productFilename
 
+  if (platform === 'darwin' || platform === 'mas') {
+    return resolveMacAppBundlePath(context)
+  }
+
   const candidates =
-    platform === 'darwin' || platform === 'mas'
-      ? [path.join(appOutDir, `${productFilename}.app`)]
-      : platform === 'win32'
-        ? [path.join(appOutDir, `${executableName}.exe`), path.join(appOutDir, `${productFilename}.exe`)]
-        : [path.join(appOutDir, executableName), path.join(appOutDir, productFilename.toLowerCase())]
+    platform === 'win32'
+      ? [path.join(appOutDir, `${executableName}.exe`), path.join(appOutDir, `${productFilename}.exe`)]
+      : [path.join(appOutDir, executableName), path.join(appOutDir, productFilename.toLowerCase())]
 
   return candidates.find((candidate) => fs.existsSync(candidate)) || null
+}
+
+function sealAndVerifyDarwinBundle(appBundlePath) {
+  if (process.platform !== 'darwin') {
+    return
+  }
+  if (!fs.existsSync(MAC_ENTITLEMENTS_PATH)) {
+    throw new Error(`[mac-bundle] Missing entitlements plist: ${MAC_ENTITLEMENTS_PATH}`)
+  }
+  // Re-seal the complete .app bundle ad-hoc after .lproj pruning and fuse flipping so both
+  // arm64 and x64 bundles carry entitlements.mac.plist and pass strict --deep verification.
+  execFileSync(
+    'codesign',
+    ['--force', '--deep', '--sign', '-', '--entitlements', MAC_ENTITLEMENTS_PATH, appBundlePath],
+    { stdio: 'inherit' }
+  )
+  execFileSync('codesign', ['--verify', '--deep', '--strict', appBundlePath], { stdio: 'inherit' })
+  console.log(
+    `[mac-bundle] Applied ${path.basename(MAC_ENTITLEMENTS_PATH)} and verified --deep --strict on ${path.basename(appBundlePath)}`
+  )
 }
 
 async function applyElectronFuses(context) {
@@ -107,9 +242,11 @@ async function applyElectronFuses(context) {
     throw new Error('[electron-fuses] @electron/fuses.getCurrentFuseWire is required for strict fuse verification')
   }
   const platform = context.electronPlatformName || process.platform
+  const isDarwinBundle =
+    process.platform === 'darwin' && (platform === 'darwin' || platform === 'mas')
   const fuseConfig = {
     version: FuseVersion.V1,
-    resetAdHocDarwinSignature: platform === 'darwin' && context.arch === 3 /* arm64 */
+    resetAdHocDarwinSignature: isDarwinBundle
   }
   for (const [name, value] of Object.entries(DESIRED_FUSES)) {
     if (FuseV1Options[name] === undefined) {
@@ -140,13 +277,18 @@ async function applyElectronFuses(context) {
       .map(([name, value]) => `${name}=${value}`)
       .join(', ')}`
   )
+
+  if (isDarwinBundle) {
+    sealAndVerifyDarwinBundle(binaryPath)
+  }
 }
 
 /**
  * electron-builder `afterPack` hook.
- * 1. Removes unused Chromium locale `.pak` files inside `<appOutDir>/locales/` (keeps en-US, zh-CN, zh-TW) while
- *    leaving runtime binaries, DLLs, ANGLE/SwiftShader, `icudtl.dat` and `resources.pak` untouched.
- * 2. Flips and reads back all 5 Electron security fuses on the packaged executable.
+ * 1. Windows/Linux: keeps only `en-US.pak` and `zh-CN.pak` inside `<appOutDir>/locales/`.
+ *    macOS: keeps only `en.lproj`, `en_US.lproj`, `zh_CN.lproj`, `zh-Hans.lproj`, `Base.lproj`
+ *    under `Electron Framework.framework/Versions/A/Resources/` and `Contents/Resources/`.
+ * 2. Flips and reads back all 5 Electron security fuses on the packaged executable or `.app` bundle.
  */
 module.exports = async function afterPack(context) {
   const appOutDir = context && context.appOutDir
@@ -154,10 +296,22 @@ module.exports = async function afterPack(context) {
     throw new Error('[prune-locales] Missing context.appOutDir')
   }
 
-  pruneLocales(appOutDir)
+  const platform = context.electronPlatformName || process.platform
+  if (platform === 'darwin' || platform === 'mas') {
+    pruneMacLocales(context)
+  } else {
+    pruneWindowsLocales(appOutDir)
+  }
   await applyElectronFuses(context)
 }
 
 module.exports.DESIRED_FUSES = DESIRED_FUSES
 module.exports.KEEP_LOCALE_PAKS = KEEP_LOCALE_PAKS
+module.exports.KEEP_MAC_LPROJS = KEEP_MAC_LPROJS
+module.exports.MAC_ENTITLEMENTS_PATH = MAC_ENTITLEMENTS_PATH
+module.exports.pruneLocales = pruneWindowsLocales
+module.exports.pruneWindowsLocales = pruneWindowsLocales
+module.exports.pruneMacLocales = pruneMacLocales
 module.exports.resolveElectronBinaryPath = resolveElectronBinaryPath
+module.exports.sealAndVerifyDarwinBundle = sealAndVerifyDarwinBundle
+module.exports.applyElectronFuses = applyElectronFuses

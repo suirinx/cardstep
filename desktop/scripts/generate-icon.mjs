@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Generates the Windows desktop icon set for CardStep from docs/assets/cardstep-master.svg:
-//   desktop/resources/icon.ico  (16, 20, 24, 32, 40, 48, 64, 128, 256 px PNG frames, 8-bit RGBA)
-//   desktop/resources/icon.png  (512 x 512, 8-bit RGBA)
+// Generates the desktop icon set for CardStep from docs/assets/cardstep-master.svg:
+//   desktop/resources/icon.ico   (16, 20, 24, 32, 40, 48, 64, 128, 256 px PNG frames, 8-bit RGBA)
+//   desktop/resources/icon.png   (512 x 512, 8-bit RGBA)
+//   desktop/resources/icon.icns  (macOS 11-chunk PNG container: 16..1024 px)
 // Rasterizes with system Chrome / Edge through playwright-core when available, otherwise falls back
 // to a pure-Node supersampled SDF renderer of the same emblem geometry.
 import fs from 'node:fs'
@@ -9,6 +10,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { encodeIcnsFromPngMap } from './generate-icns.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DESKTOP_DIR = path.resolve(__dirname, '..')
@@ -420,9 +422,28 @@ async function main() {
   const pngPath = path.join(RESOURCES_DIR, 'icon.png')
   fs.writeFileSync(pngPath, png512)
 
+  // 3. macOS 11-chunk ICNS (16..1024 px PNG chunks)
+  const pngBySize = new Map([
+    [512, png512],
+    [1024, encodePng(1024, 1024, master.width === 1024 && master.height === 1024
+      ? master.rgba
+      : resizeRgbaArea(master.rgba, master.width, master.height, 1024, 1024))]
+  ])
+  for (const size of [16, 32, 64, 128, 256]) {
+    const existing = icoEntries.find((entry) => entry.size === size)
+    pngBySize.set(
+      size,
+      existing ? existing.png : encodePng(size, size, resizeRgbaArea(master.rgba, master.width, master.height, size, size))
+    )
+  }
+  const icnsBuf = encodeIcnsFromPngMap(pngBySize)
+  const icnsPath = path.join(RESOURCES_DIR, 'icon.icns')
+  fs.writeFileSync(icnsPath, icnsBuf)
+
   console.log(
-    `Generated ${path.relative(REPO_ROOT, icoPath)} (${icoBuf.length} bytes, ${ICO_SIZES.length} sizes) and ` +
-      `${path.relative(REPO_ROOT, pngPath)} (${png512.length} bytes, 512x512).`
+    `Generated ${path.relative(REPO_ROOT, icoPath)} (${icoBuf.length} bytes, ${ICO_SIZES.length} sizes), ` +
+      `${path.relative(REPO_ROOT, pngPath)} (${png512.length} bytes, 512x512) and ` +
+      `${path.relative(REPO_ROOT, icnsPath)} (${icnsBuf.length} bytes, 11 chunks).`
   )
 }
 

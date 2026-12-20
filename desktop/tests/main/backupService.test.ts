@@ -162,8 +162,8 @@ describe('backupService', () => {
     const nonSqliteRaw = join(dir, 'not-sqlite.bin')
     const nonSqliteBak = join(dir, 'not-sqlite.csbackup')
     await writeFile(nonSqliteRaw, Buffer.from('definitely not a sqlite database'.repeat(10)))
-    await encryptFile('backup', nonSqliteRaw, nonSqliteBak, 'pass')
-    await expectErrorCode(restoreBackup(port, 'pass', nonSqliteBak), 'INVALID_FILE')
+    await encryptFile('backup', nonSqliteRaw, nonSqliteBak, 'backup-pass')
+    await expectErrorCode(restoreBackup(port, 'backup-pass', nonSqliteBak), 'INVALID_FILE')
 
     // 2. Corrupted SQLite database (valid header, mangled interior bytes)
     const corruptRaw = join(dir, 'corrupt.db')
@@ -174,8 +174,8 @@ describe('backupService', () => {
     corruptBuf.fill(0xff, 4096, Math.min(corruptBuf.length, 8192))
     await writeFile(corruptRaw, corruptBuf)
     const corruptBak = join(dir, 'corrupt.csbackup')
-    await encryptFile('backup', corruptRaw, corruptBak, 'pass')
-    await expectErrorCode(restoreBackup(port, 'pass', corruptBak), 'INVALID_FILE')
+    await encryptFile('backup', corruptRaw, corruptBak, 'backup-pass')
+    await expectErrorCode(restoreBackup(port, 'backup-pass', corruptBak), 'INVALID_FILE')
 
     // 3. Schema version too new (user_version = 2)
     const newerRaw = join(dir, 'v2.db')
@@ -183,8 +183,8 @@ describe('backupService', () => {
     newerDb.exec('PRAGMA journal_mode = DELETE')
     newerDb.close()
     const newerBak = join(dir, 'v2.csbackup')
-    await encryptFile('backup', newerRaw, newerBak, 'pass')
-    await expectErrorCode(restoreBackup(port, 'pass', newerBak), 'INVALID_FILE')
+    await encryptFile('backup', newerRaw, newerBak, 'backup-pass')
+    await expectErrorCode(restoreBackup(port, 'backup-pass', newerBak), 'INVALID_FILE')
 
     // 4. Foreign key violation inside candidate DB
     const fkRaw = join(dir, 'fk.db')
@@ -199,8 +199,8 @@ describe('backupService', () => {
     ).run()
     fkDb.close()
     const fkBak = join(dir, 'fk.csbackup')
-    await encryptFile('backup', fkRaw, fkBak, 'pass')
-    await expectErrorCode(restoreBackup(port, 'pass', fkBak), 'INVALID_FILE')
+    await encryptFile('backup', fkRaw, fkBak, 'backup-pass')
+    await expectErrorCode(restoreBackup(port, 'backup-pass', fkBak), 'INVALID_FILE')
 
     // 5. Missing required table
     const missingRaw = join(dir, 'missing.db')
@@ -209,8 +209,8 @@ describe('backupService', () => {
     missingDb.exec('DROP TABLE reminder_dismissals')
     missingDb.close()
     const missingBak = join(dir, 'missing.csbackup')
-    await encryptFile('backup', missingRaw, missingBak, 'pass')
-    await expectErrorCode(restoreBackup(port, 'pass', missingBak), 'INVALID_FILE')
+    await encryptFile('backup', missingRaw, missingBak, 'backup-pass')
+    await expectErrorCode(restoreBackup(port, 'backup-pass', missingBak), 'INVALID_FILE')
 
     // 6. Wrong passphrase on valid backup
     const validBak = join(dir, 'valid.csbackup')
@@ -230,22 +230,27 @@ describe('backupService', () => {
 
     const db = createSchemaDb(livePath, 'Backup Name')
     const port = new TestBackupDbPort(livePath, db)
-    await exportBackup(port, 'pass', backupPath)
+    await exportBackup(port, 'backup-pass', backupPath)
 
     port.getDb().prepare('UPDATE credit_cards SET name = ?').run('Pre-Failure Live Name')
     port.failNextReopen = true
 
-    await expect(restoreBackup(port, 'pass', backupPath)).rejects.toThrow('Simulated reopen failure')
+    await expect(restoreBackup(port, 'backup-pass', backupPath)).rejects.toThrow('Simulated reopen failure')
     // Rollback restored original DB and called reopenAfterSwap a second time
     expect(port.reopenCalls).toBe(2)
     const row = port.getDb().prepare('SELECT name FROM credit_cards').get() as { name: string }
     expect(row.name).toBe('Pre-Failure Live Name')
   })
 
-  it('verifyCandidateDatabase rejects empty files', async () => {
+  it('verifyCandidateDatabase rejects empty files and exportBackup rejects passphrases < 6 chars (D-2)', async () => {
     const dir = await makeTmpDir()
     const emptyPath = join(dir, 'empty.db')
     await writeFile(emptyPath, Buffer.alloc(0))
     await expectErrorCode(verifyCandidateDatabase(emptyPath), 'INVALID_FILE')
+
+    const livePath = join(dir, 'short.db')
+    const db = createSchemaDb(livePath, 'Short Pass Card')
+    const port = new TestBackupDbPort(livePath, db)
+    await expectErrorCode(exportBackup(port, '12345', join(dir, 'out.csbackup')), 'VALIDATION_ERROR')
   })
 })

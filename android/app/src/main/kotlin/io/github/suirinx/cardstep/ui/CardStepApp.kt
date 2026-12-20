@@ -10,14 +10,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CreditCard
-import androidx.compose.material.icons.rounded.Dashboard
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,6 +52,7 @@ import io.github.suirinx.cardstep.data.model.TxType
 import io.github.suirinx.cardstep.data.repository.AppLocale
 import io.github.suirinx.cardstep.data.repository.VaultBootState
 import io.github.suirinx.cardstep.ui.components.CardStepBrandMark
+import io.github.suirinx.cardstep.ui.components.CardStepIcons
 import io.github.suirinx.cardstep.ui.components.FailClosedLockDialog
 import io.github.suirinx.cardstep.ui.components.LocalAppLocked
 import io.github.suirinx.cardstep.ui.screens.CardsScreen
@@ -99,10 +92,10 @@ private data class BottomNavTab(
 )
 
 private val BOTTOM_TABS = listOf(
-    BottomNavTab(TopRoutes.OVERVIEW, "总览", "Overview", Icons.Rounded.Dashboard),
-    BottomNavTab(TopRoutes.CARDS, "卡片", "Cards", Icons.Rounded.CreditCard),
-    BottomNavTab(TopRoutes.LEDGER, "账单", "Ledger", Icons.AutoMirrored.Rounded.ReceiptLong),
-    BottomNavTab(TopRoutes.MORE, "更多", "More", Icons.Rounded.MoreHoriz),
+    BottomNavTab(TopRoutes.OVERVIEW, "总览", "Overview", CardStepIcons.Dashboard),
+    BottomNavTab(TopRoutes.CARDS, "卡片", "Cards", CardStepIcons.CreditCard),
+    BottomNavTab(TopRoutes.LEDGER, "账单", "Ledger", CardStepIcons.ReceiptLong),
+    BottomNavTab(TopRoutes.MORE, "更多", "More", CardStepIcons.MoreHoriz),
 )
 
 @Composable
@@ -145,10 +138,14 @@ fun CardStepApp(
                         when {
                             currentBoot is VaultBootState.CorruptedReadOnly -> {
                                 val authVm = rememberRetainedViewModel(container)
+                                val recoveryFeedback by authVm.feedback.collectAsStateWithLifecycle()
                                 RecoveryScreen(
                                     corrupted = currentBoot,
                                     isZh = isZh,
+                                    feedback = recoveryFeedback,
+                                    onClearFeedback = authVm::clearFeedback,
                                     onBeforeExternalActivity = { container.lockManager.suppressNextPauseLockOnce() },
+                                    onSensitiveScreenChanged = { container.setSensitiveScreenActive(it) },
                                     onRestoreBackup = { pass, openIn -> authVm.restoreBackup(pass, openIn) },
                                     onQuarantineAndReset = { authVm.quarantineAndReset() },
                                 )
@@ -239,6 +236,7 @@ private fun CardStepMainShell(
     val state by vm.uiState.collectAsStateWithLifecycle()
     val feedback by vm.feedback.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val syncOverwriteState by vm.syncOverwriteState.collectAsStateWithLifecycle()
 
     val isZh = state.prefs.locale == AppLocale.ZH_CN
     val navController = rememberNavController()
@@ -302,7 +300,7 @@ private fun CardStepMainShell(
                             modifier = Modifier.testTag("btn_toggle_privacy"),
                         ) {
                             Icon(
-                                imageVector = if (state.prefs.privacyMasked) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                imageVector = if (state.prefs.privacyMasked) CardStepIcons.VisibilityOff else CardStepIcons.Visibility,
                                 contentDescription = if (isZh) "切换隐私隐藏" else "Toggle Privacy Mode",
                                 tint = if (state.prefs.privacyMasked) colors.accentText else colors.inkSecondary,
                             )
@@ -313,7 +311,7 @@ private fun CardStepMainShell(
                                 modifier = Modifier.testTag("btn_lock_now"),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Lock,
+                                    imageVector = CardStepIcons.Lock,
                                     contentDescription = if (isZh) "立即锁定" else "Lock Now",
                                     tint = colors.inkSecondary,
                                 )
@@ -431,6 +429,7 @@ private fun CardStepMainShell(
             composable(MoreRoutes.SYNC) {
                 SyncAndBackupScreen(
                     state = state,
+                    syncOverwriteState = syncOverwriteState,
                     pendingPairingUri = pendingPairingUri,
                     onConsumePairingUri = { container.consumePendingPairingUri() },
                     onBack = { navController.popBackStack() },
@@ -438,10 +437,16 @@ private fun CardStepMainShell(
                     onSensitiveScreenChanged = { container.setSensitiveScreenActive(it) },
                     onExportBackup = vm::exportBackup,
                     onRestoreBackup = vm::restoreBackup,
+                    onSaveCloudBinding = vm::saveCloudSyncConfig,
+                    onSaveCloudPassphrase = vm::saveCloudSyncPassphrase,
+                    onClearCloudBinding = vm::clearCloudSyncConfig,
+                    onPreviewCloudOverwrite = vm::requestCloudOverwritePreview,
                     onSaveWebDav = vm::saveWebDavConfig,
                     onClearWebDav = vm::clearWebDavConfig,
-                    onRunWebDavSync = vm::runWebDavSync,
-                    onRunLanSync = vm::runLanSync,
+                    onPreviewWebDavOverwrite = vm::requestWebDavOverwritePreview,
+                    onPreviewLanOverwrite = vm::requestLanOverwritePreview,
+                    onConfirmOverwrite = vm::confirmPendingOverwrite,
+                    onCancelOverwrite = vm::cancelPendingOverwrite,
                 )
             }
 

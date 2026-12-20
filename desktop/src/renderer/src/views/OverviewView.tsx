@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -19,8 +19,13 @@ import { maskLast4, maskPercent, maskProgressWidth } from '../lib/privacy'
 import { useAppStore } from '../stores/useAppStore'
 import { Badge } from '../components/common/Badge'
 import { Money } from '../components/common/Money'
-import { CardFormModal } from '../components/forms/CardFormModal'
-import { TxFormModal } from '../components/forms/TxFormModal'
+
+const CardFormModal = lazy(() =>
+  import('../components/forms/CardFormModal').then((m) => ({ default: m.CardFormModal }))
+)
+const TxFormModal = lazy(() =>
+  import('../components/forms/TxFormModal').then((m) => ({ default: m.TxFormModal }))
+)
 
 export function OverviewView() {
   const snapshot = useAppStore((s) => s.snapshot)
@@ -624,18 +629,26 @@ export function OverviewView() {
         </>
       )}
 
-      <CardFormModal
-        open={cardModalOpen}
-        editingCard={editingCard}
-        onClose={() => setCardModalOpen(false)}
-      />
+      {cardModalOpen && (
+        <Suspense fallback={null}>
+          <CardFormModal
+            open={cardModalOpen}
+            editingCard={editingCard}
+            onClose={() => setCardModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <TxFormModal
-        open={txModalState.open}
-        initialCardId={txModalState.cardId}
-        initialTxType={txModalState.txType}
-        onClose={() => setTxModalState((prev) => ({ ...prev, open: false }))}
-      />
+      {txModalState.open && (
+        <Suspense fallback={null}>
+          <TxFormModal
+            open={txModalState.open}
+            initialCardId={txModalState.cardId}
+            initialTxType={txModalState.txType}
+            onClose={() => setTxModalState((prev) => ({ ...prev, open: false }))}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

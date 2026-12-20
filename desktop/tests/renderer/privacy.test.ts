@@ -86,5 +86,18 @@ describe('privacy mode formatters & canary 8362517 guard', () => {
     expect(formatBytes(2048)).toBe('2.0 KB')
     expect(formatCountdown(299_100)).toBe('05:00')
     expect(formatCountdown(0)).toBe('00:00')
+
+    // D-3: backup filenames, sizes, timestamps, and swipe counts never leak canary 8362517 in privacy mode
+    const canaryBackupName = `cardstep-${PRIVACY_CANARY}.csbackup`
+    const maskedBackupName = maskText(canaryBackupName, true)
+    expect(maskedBackupName).toBe(PRIVACY_MASK)
+    expect(maskedBackupName).not.toContain(PRIVACY_CANARY)
+
+    const maskedTimestamp = maskText('2026-12-20T19:37:52.000Z', true)
+    expect(maskedTimestamp).toBe(PRIVACY_MASK)
+    expect(maskedTimestamp).not.toMatch(/\d/)
+
+    expect(maskProgressWidth(5000, true)).toBe(0)
+    expect(maskCount(6, true)).toBe(COUNT_MASK)
   })
 })

@@ -17,6 +17,10 @@
     "icon:generate": "node scripts/generate-icon.mjs",
     "pack:dir": "npm run build && electron-builder --win --dir",
     "dist:win": "npm run build && electron-builder --win nsis --x64 && electron-builder --win portable --x64 --prepackaged release/win-unpacked -c.compression=normal",
+    "dist:mac:arm64": "npm run build && electron-builder --mac dmg --arm64",
+    "dist:mac:x64": "npm run build && electron-builder --mac dmg --x64",
+    "dist:mac": "npm run build && electron-builder --mac dmg --arm64 --x64",
+    "analyze:bundle": "node scripts/analyze-bundle.mjs",
     "smoke:packaged": "node scripts/smoke-packaged-electron.mjs",
     "test:e2e:packaged": "node scripts/e2e-packaged-electron.mjs"
   },

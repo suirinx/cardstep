@@ -1,0 +1,30 @@
+name: CardStep Repository Guards
+description: Run sensitive-file guard, sensitive-file tests, clean-room verification, and icon verification.
+
+runs:
+  using: composite
+  steps:
+    - name: Guard sensitive tracked files
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      run: ./desktop/scripts/guard-sensitive-files.ps1
+
+    - name: Test sensitive file guard
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      run: ./desktop/tests/release/guard-sensitive-files.ps1
+
+    - name: Run clean-room verification
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        set -euo pipefail
+        node scripts/check-clean-room.mjs --self-test
+        node scripts/check-clean-room.mjs
+
+    - name: Run icon verification
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        set -euo pipefail
+        node scripts/verify-icons.mjs

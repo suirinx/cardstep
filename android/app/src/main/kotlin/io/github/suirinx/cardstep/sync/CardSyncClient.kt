@@ -1,11 +1,21 @@
 package io.github.suirinx.cardstep.sync
 
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import io.github.suirinx.cardstep.crypto.CardBackupCrypto
 import io.github.suirinx.cardstep.crypto.CardCryptoException
 import io.github.suirinx.cardstep.data.model.CardStepSyncEnvelopeV1
+import io.github.suirinx.cardstep.data.model.LedgerSnapshot
 import io.github.suirinx.cardstep.data.repository.CardStepRepository
 import io.github.suirinx.cardstep.domain.CardSyncMergeEngine
+import io.github.suirinx.cardstep.domain.PrivacyFormatters
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
@@ -24,10 +34,64 @@ class CardSyncException(
     override val cause: Throwable? = null,
 ) : Exception(message, cause)
 
+enum class SyncTransport {
+    CLOUD_DRIVE,
+    WEBDAV,
+    LAN,
+}
+
+enum class SyncOverwriteDirection(val wireHeaderValue: String) {
+    /** Overwrite remote (Cloud Drive / WebDAV / Desktop) using this phone's local ledger. */
+    PUSH_OVERWRITE("push_overwrite"),
+
+    /** Overwrite this phone's local ledger using remote data (after taking local backup). */
+    PULL_OVERWRITE("pull_overwrite"),
+}
+
+data class SyncLedgerCounts(
+    val cards: Int,
+    val statements: Int,
+    val transactions: Int,
+    val installments: Int,
+    val dismissals: Int = 0,
+) {
+    companion object {
+        fun fromSnapshot(snap: LedgerSnapshot): SyncLedgerCounts = SyncLedgerCounts(
+            cards = snap.cards.size,
+            statements = snap.statements.size,
+            transactions = snap.transactions.size,
+            installments = snap.installments.size,
+            dismissals = snap.dismissals.size,
+        )
+
+        fun fromEnvelope(env: CardStepSyncEnvelopeV1): SyncLedgerCounts = SyncLedgerCounts(
+            cards = env.cards.size,
+            statements = env.statements.size,
+            transactions = env.transactions.size,
+            installments = env.installments.size,
+            dismissals = env.dismissals.size,
+        )
+    }
+}
+
 data class LanPairingTarget(
     val host: String,
     val port: Int,
     val code: String,
+    val direction: SyncOverwriteDirection? = null,
+)
+
+data class SyncOverwritePreview(
+    val transport: SyncTransport,
+    val direction: SyncOverwriteDirection,
+    val targetLabel: String,
+    val localCounts: SyncLedgerCounts,
+    val remoteExists: Boolean,
+    val remoteCounts: SyncLedgerCounts? = null,
+    val remoteExportedAt: String? = null,
+    val remoteDeviceId: String? = null,
+    val remoteEtag: String? = null,
+    val lanTarget: LanPairingTarget? = null,
 )
 
 data class SyncOutcome(
@@ -36,159 +100,843 @@ data class SyncOutcome(
     val transactionsCount: Int,
     val installmentsCount: Int,
     val remoteCreated: Boolean = false,
+    val direction: SyncOverwriteDirection = SyncOverwriteDirection.PUSH_OVERWRITE,
+    val preOverwriteBackupPath: String? = null,
 )
 
+/** Abstraction for reading/writing the encrypted `cardstep-sync-v1.enc` blob in cloud/SAF storage. */
+interface CloudSyncFileStore {
+    val displayLabel: String
+
+    /** Reads raw encrypted bytes, or returns null when the file does not exist yet or is empty. */
+    fun readBytesOrNull(): ByteArray?
+
+    /** Overwrites the target sync file completely with [bytes]. */
+    fun writeBytes(bytes: ByteArray)
+}
+
 /**
- * End-to-end encrypted WebDAV (`cardstep-sync-v1.enc`) and LAN Wi-Fi Direct
- * (`POST /api/sync/v1/exchange`) client implementing `CARDSTEP_V1_CONTRACT.md` §5 and #329.
+ * Android Storage Access Framework (SAF) store supporting Google Drive, OneDrive, iCloud Drive
+ * document providers, and local/cloud folders:
+ * - Single document URIs (`ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT`)
+ * - Folder tree URIs (`ACTION_OPEN_DOCUMENT_TREE`), aligned with Desktop `CardStepSync/cardstep-sync-v1.enc`:
+ *   - Read: checks `<picked>/cardstep-sync-v1.enc`, falling back to `<picked>/CardStepSync/cardstep-sync-v1.enc`.
+ *   - Write: if `<picked>` is named `CardStepSync` (case-insensitive) or already contains
+ *     `cardstep-sync-v1.enc`, writes directly inside `<picked>`; otherwise resolves or creates
+ *     `CardStepSync` and writes `CardStepSync/cardstep-sync-v1.enc`.
+ * - Local `file://` URIs (for unit tests and direct file/folder paths with identical subfolder logic).
+ */
+class SafCloudSyncFileStore(
+    private val context: Context,
+    private val uri: Uri,
+    label: String? = null,
+    private val targetFileName: String = CardSyncClient.SYNC_OBJECT_NAME,
+    private val subdirName: String = CardSyncClient.CLOUD_SYNC_SUBDIR_NAME,
+) : CloudSyncFileStore {
+
+    override val displayLabel: String = label?.takeIf { it.isNotBlank() }
+        ?: resolveSafDisplayLabel(context, uri)
+
+    override fun readBytesOrNull(): ByteArray? {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val file = resolveLocalFileForRead() ?: return null
+            if (!file.isFile || file.length() == 0L) return null
+            if (file.length() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
+                throw CardSyncException("PAYLOAD_TOO_LARGE", "Cloud sync file exceeds 32 MiB limit")
+            }
+            return file.readBytes()
+        }
+
+        val docUri = resolveReadableDocumentUri() ?: return null
+        val stream = try {
+            context.contentResolver.openInputStream(docUri)
+        } catch (_: FileNotFoundException) {
+            return null
+        } catch (e: SecurityException) {
+            throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud file permission expired; please re-bind", e)
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_READ_FAILED", "Unable to open cloud sync file", e)
+        } ?: return null
+
+        return stream.use { readBoundedBytes(it) }.takeIf { it.isNotEmpty() }
+    }
+
+    override fun writeBytes(bytes: ByteArray) {
+        if (bytes.size.toLong() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
+            throw CardSyncException("PAYLOAD_TOO_LARGE", "Encrypted sync blob exceeds 32 MiB limit")
+        }
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val file = resolveLocalFileForWrite()
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            try {
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+            return
+        }
+
+        val docUri = resolveWritableDocumentUri()
+        val output = try {
+            // "wt" guarantees truncation so shorter payloads never leave trailing bytes on Android 10+.
+            try {
+                context.contentResolver.openOutputStream(docUri, "wt")
+            } catch (_: IllegalArgumentException) {
+                context.contentResolver.openOutputStream(docUri)
+            } catch (_: UnsupportedOperationException) {
+                context.contentResolver.openOutputStream(docUri)
+            }
+        } catch (e: SecurityException) {
+            throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud write permission denied; please re-bind", e)
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_WRITE_FAILED", "Unable to write cloud sync file", e)
+        } ?: throw CardSyncException("SAF_WRITE_FAILED", "Cloud provider returned null output stream")
+
+        try {
+            output.use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+        } catch (e: IOException) {
+            throw CardSyncException("SAF_WRITE_FAILED", "Failed writing cloud sync file", e)
+        }
+    }
+
+    private fun resolveLocalFileForRead(): File? {
+        val raw = File(uri.path ?: throw CardSyncException("INVALID_URI", "Invalid local file URI"))
+        if (!raw.isDirectory) return raw
+        val direct = File(raw, targetFileName)
+        if (direct.isFile && direct.length() > 0L) return direct
+        val exactSubdir = File(raw, subdirName)
+        if (exactSubdir.isDirectory) {
+            val nested = File(exactSubdir, targetFileName)
+            if (nested.isFile && nested.length() > 0L) return nested
+        }
+        val ciSubdir = raw.listFiles()?.firstOrNull { it.isDirectory && it.name.equals(subdirName, ignoreCase = true) }
+        if (ciSubdir != null) {
+            val nested = File(ciSubdir, targetFileName)
+            if (nested.isFile && nested.length() > 0L) return nested
+        }
+        return null
+    }
+
+    private fun resolveLocalFileForWrite(): File {
+        val raw = File(uri.path ?: throw CardSyncException("INVALID_URI", "Invalid local file URI"))
+        if (!raw.isDirectory) return raw
+        val direct = File(raw, targetFileName)
+        if (raw.name.equals(subdirName, ignoreCase = true) || direct.isFile) {
+            return direct
+        }
+        val existingSubdir = raw.listFiles()?.firstOrNull {
+            it.isDirectory && it.name.equals(subdirName, ignoreCase = true)
+        } ?: File(raw, subdirName).apply { mkdirs() }
+        return File(existingSubdir, targetFileName)
+    }
+
+    private fun resolveReadableDocumentUri(): Uri? {
+        if (!DocumentsContract.isTreeUri(uri)) return uri
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
+        findChildEntryInTree(uri, rootDocId, targetFileName, requireDir = false)?.let { directDocId ->
+            return DocumentsContract.buildDocumentUriUsingTree(uri, directDocId)
+        }
+        val subDirDocId = findChildEntryInTree(
+            treeUri = uri,
+            parentDocId = rootDocId,
+            childName = subdirName,
+            requireDir = true,
+            ignoreCase = true,
+        ) ?: return null
+        val nestedFileDocId = findChildEntryInTree(
+            treeUri = uri,
+            parentDocId = subDirDocId,
+            childName = targetFileName,
+            requireDir = false,
+        ) ?: return null
+        return DocumentsContract.buildDocumentUriUsingTree(uri, nestedFileDocId)
+    }
+
+    private fun resolveWritableDocumentUri(): Uri {
+        if (!DocumentsContract.isTreeUri(uri)) return uri
+        val rootDocId = DocumentsContract.getTreeDocumentId(uri)
+        // 1. If <picked> already contains cardstep-sync-v1.enc, reuse it directly.
+        findChildEntryInTree(uri, rootDocId, targetFileName, requireDir = false)?.let { directDocId ->
+            return DocumentsContract.buildDocumentUriUsingTree(uri, directDocId)
+        }
+        val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(uri, rootDocId)
+        val rootName = resolveTreeRootName(uri) ?: displayLabel
+        // 2. If <picked> itself is named CardStepSync (case-insensitive), create directly inside it.
+        if (rootName.equals(subdirName, ignoreCase = true)) {
+            return createDocumentInParent(rootDocUri, "application/octet-stream", targetFileName)
+        }
+        // 3. Otherwise resolve or create child directory CardStepSync, then resolve or create target file inside it.
+        val existingSubDirId = findChildEntryInTree(
+            treeUri = uri,
+            parentDocId = rootDocId,
+            childName = subdirName,
+            requireDir = true,
+            ignoreCase = true,
+        )
+        val subDirUri: Uri
+        val subDirDocId: String
+        if (existingSubDirId != null) {
+            subDirDocId = existingSubDirId
+            subDirUri = DocumentsContract.buildDocumentUriUsingTree(uri, existingSubDirId)
+        } else {
+            subDirUri = createDocumentInParent(rootDocUri, DocumentsContract.Document.MIME_TYPE_DIR, subdirName)
+            subDirDocId = runCatching { DocumentsContract.getDocumentId(subDirUri) }.getOrNull().orEmpty()
+        }
+        if (subDirDocId.isNotEmpty()) {
+            findChildEntryInTree(uri, subDirDocId, targetFileName, requireDir = false)?.let { nestedDocId ->
+                return DocumentsContract.buildDocumentUriUsingTree(uri, nestedDocId)
+            }
+        }
+        return createDocumentInParent(subDirUri, "application/octet-stream", targetFileName)
+    }
+
+    private fun createDocumentInParent(parentDocUri: Uri, mimeType: String, name: String): Uri =
+        try {
+            DocumentsContract.createDocument(context.contentResolver, parentDocUri, mimeType, name)
+                ?: throw CardSyncException("SAF_CREATE_FAILED", "Cloud folder refused to create sync target")
+        } catch (e: CardSyncException) {
+            throw e
+        } catch (e: SecurityException) {
+            throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud folder write permission denied", e)
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_CREATE_FAILED", "Unable to create sync target in cloud folder", e)
+        }
+
+    private fun resolveTreeRootName(treeUri: Uri): String? = runCatching {
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        context.contentResolver.query(
+            docUri,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+    private fun findChildEntryInTree(
+        treeUri: Uri,
+        parentDocId: String,
+        childName: String,
+        requireDir: Boolean,
+        ignoreCase: Boolean = false,
+    ): String? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        return try {
+            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                if (idIdx < 0 || nameIdx < 0) return@use null
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameIdx) ?: continue
+                    val matchesName = if (ignoreCase) name.equals(childName, ignoreCase = true) else name == childName
+                    if (!matchesName) continue
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                    val isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                    if (requireDir && !isDir) continue
+                    if (!requireDir && isDir) continue
+                    return@use cursor.getString(idIdx)
+                }
+                null
+            }
+        } catch (e: SecurityException) {
+            throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud folder permission expired; please re-bind", e)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readBoundedBytes(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
+                throw CardSyncException("PAYLOAD_TOO_LARGE", "Cloud sync file exceeds 32 MiB limit")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    companion object {
+        fun resolveSafDisplayLabel(context: Context, uri: Uri): String {
+            if (uri.scheme.equals("file", ignoreCase = true)) {
+                val f = uri.path?.let { File(it) }
+                return f?.name?.takeIf { it.isNotBlank() } ?: CardSyncClient.SYNC_OBJECT_NAME
+            }
+            val fromTree = runCatching {
+                if (DocumentsContract.isTreeUri(uri)) {
+                    val docId = DocumentsContract.getTreeDocumentId(uri)
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(uri, docId)
+                    context.contentResolver.query(
+                        docUri,
+                        arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                        null,
+                        null,
+                        null,
+                    )?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                } else {
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null,
+                    )?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }
+            }.getOrNull()
+            return fromTree?.takeIf { it.isNotBlank() }
+                ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')?.takeIf { it.isNotBlank() }
+                ?: CardSyncClient.SYNC_OBJECT_NAME
+        }
+    }
+}
+
+/**
+ * Privacy-safe confirmation dialog copy formatter for Direct Overwrite previews.
+ * Ensures zero amounts, identifiers, or Privacy Canary (`8362517`) values leak when masked.
+ */
+data class FormattedOverwriteDialogCopy(
+    val title: String,
+    val warningBanner: String,
+    val directionLine: String,
+    val targetLine: String,
+    val localSummaryLine: String,
+    val remoteSummaryLine: String,
+    val confirmButtonLabel: String,
+)
+
+object SyncPreviewFormatter {
+    fun formatConfirmation(
+        preview: SyncOverwritePreview,
+        isChinese: Boolean,
+        privacyMasked: Boolean,
+    ): FormattedOverwriteDialogCopy {
+        val isPush = preview.direction == SyncOverwriteDirection.PUSH_OVERWRITE
+        val title = if (isPush) {
+            if (isChinese) "确认覆盖上传？" else "Confirm Push Overwrite?"
+        } else {
+            if (isChinese) "确认拉取并覆盖本机？" else "Confirm Pull Overwrite?"
+        }
+        val warningBanner = if (isChinese) {
+            "每次同步将直接覆盖历史数据，拉取覆盖本机前会自动保存本地恢复备份。"
+        } else {
+            "Every sync directly overwrites existing data. A local recovery backup is automatically saved before pulling over this device."
+        }
+        val directionLine = when (preview.transport) {
+            SyncTransport.CLOUD_DRIVE -> if (isPush) {
+                if (isChinese) "方向：本机数据 -> 直接覆盖云盘文件" else "Direction: This phone -> Overwrite cloud file"
+            } else {
+                if (isChinese) "方向：云盘文件 -> 直接覆盖本机数据" else "Direction: Cloud file -> Overwrite this phone"
+            }
+            SyncTransport.WEBDAV -> if (isPush) {
+                if (isChinese) "方向：本机数据 -> 直接覆盖 WebDAV 远端" else "Direction: This phone -> Overwrite WebDAV remote"
+            } else {
+                if (isChinese) "方向：WebDAV 远端 -> 直接覆盖本机数据" else "Direction: WebDAV remote -> Overwrite this phone"
+            }
+            SyncTransport.LAN -> if (isPush) {
+                if (isChinese) "方向：本机数据 -> 直接覆盖电脑端" else "Direction: This phone -> Overwrite Desktop"
+            } else {
+                if (isChinese) "方向：电脑端数据 -> 直接覆盖本机" else "Direction: Desktop -> Overwrite this phone"
+            }
+        }
+
+        val safeTarget = if (privacyMasked) {
+            when (preview.transport) {
+                SyncTransport.CLOUD_DRIVE -> if (isChinese) "云盘同步文件 (${PrivacyFormatters.MASK_TEXT})" else "Cloud Sync (${PrivacyFormatters.MASK_TEXT})"
+                SyncTransport.WEBDAV -> if (isChinese) "WebDAV (${PrivacyFormatters.MASK_TEXT})" else "WebDAV (${PrivacyFormatters.MASK_TEXT})"
+                SyncTransport.LAN -> if (isChinese) "局域网设备 (${PrivacyFormatters.MASK_TEXT})" else "LAN Peer (${PrivacyFormatters.MASK_TEXT})"
+            }
+        } else {
+            preview.targetLabel
+        }
+        val targetLine = (if (isChinese) "目标：" else "Target: ") + safeTarget
+
+        val lc = preview.localCounts
+        val localSummaryLine = if (isChinese) {
+            "本机当前：${PrivacyFormatters.count(lc.cards.toLong(), privacyMasked)} 张卡 · " +
+                "${PrivacyFormatters.count(lc.statements.toLong(), privacyMasked)} 期账单 · " +
+                "${PrivacyFormatters.count(lc.transactions.toLong(), privacyMasked)} 条流水 · " +
+                "${PrivacyFormatters.count(lc.installments.toLong(), privacyMasked)} 笔分期"
+        } else {
+            "Local now: ${PrivacyFormatters.count(lc.cards.toLong(), privacyMasked)} cards · " +
+                "${PrivacyFormatters.count(lc.statements.toLong(), privacyMasked)} statements · " +
+                "${PrivacyFormatters.count(lc.transactions.toLong(), privacyMasked)} tx · " +
+                "${PrivacyFormatters.count(lc.installments.toLong(), privacyMasked)} plans"
+        }
+
+        val rc = preview.remoteCounts
+        val remoteSummaryLine = when {
+            preview.transport == SyncTransport.LAN -> if (isChinese) {
+                "远端电脑：确认后将使用一次性 6 位配对码建立加密直连"
+            } else {
+                "Desktop peer: Encrypted 1-time pairing exchange starts upon confirmation"
+            }
+            !preview.remoteExists -> if (isChinese) {
+                "远端状态：尚无同步文件，确认后将新建加密文件"
+            } else {
+                "Remote status: No sync file yet; a new encrypted file will be created"
+            }
+            rc == null -> if (isChinese) {
+                "远端状态：云端文件已存在但当前口令无法解密，推送将直接覆盖"
+            } else {
+                "Remote status: Remote file exists but cannot be decrypted with current passphrase; pushing will overwrite it"
+            }
+            else -> {
+                val timePart = preview.remoteExportedAt?.takeIf { it.isNotBlank() }?.let { ts ->
+                    val displayTs = if (privacyMasked) PrivacyFormatters.MASK_TEXT else ts.take(19).replace('T', ' ')
+                    if (isChinese) "（导出于 $displayTs）" else " (exported $displayTs)"
+                }.orEmpty()
+                if (isChinese) {
+                    "远端快照：${PrivacyFormatters.count(rc.cards.toLong(), privacyMasked)} 张卡 · " +
+                        "${PrivacyFormatters.count(rc.statements.toLong(), privacyMasked)} 期账单 · " +
+                        "${PrivacyFormatters.count(rc.transactions.toLong(), privacyMasked)} 条流水 · " +
+                        "${PrivacyFormatters.count(rc.installments.toLong(), privacyMasked)} 笔分期$timePart"
+                } else {
+                    "Remote snapshot: ${PrivacyFormatters.count(rc.cards.toLong(), privacyMasked)} cards · " +
+                        "${PrivacyFormatters.count(rc.statements.toLong(), privacyMasked)} statements · " +
+                        "${PrivacyFormatters.count(rc.transactions.toLong(), privacyMasked)} tx · " +
+                        "${PrivacyFormatters.count(rc.installments.toLong(), privacyMasked)} plans$timePart"
+                }
+            }
+        }
+
+        val confirmButtonLabel = if (isPush) {
+            if (isChinese) "确认覆盖上传" else "Confirm Push Overwrite"
+        } else {
+            if (isChinese) "确认备份并覆盖本机" else "Backup & Pull Overwrite"
+        }
+
+        return FormattedOverwriteDialogCopy(
+            title = title,
+            warningBanner = warningBanner,
+            directionLine = directionLine,
+            targetLine = targetLine,
+            localSummaryLine = localSummaryLine,
+            remoteSummaryLine = remoteSummaryLine,
+            confirmButtonLabel = confirmButtonLabel,
+        )
+    }
+}
+
+/**
+ * Maps sync exceptions to privacy-safe, strictly localized `zh-CN` / `en` messages and sanitized
+ * error codes without ever exposing raw exception text, host:port strings, or file/URI paths.
+ */
+object SyncErrorFormatter {
+    fun errorCodeOf(error: Throwable): String =
+        if (error is CardSyncException) error.code else "UNKNOWN_ERROR"
+
+    fun formatPair(error: Throwable): Pair<String, String> {
+        val code = (error as? CardSyncException)?.code
+        return when {
+            code == CardSyncClient.ERROR_OVERWRITE_CONFIRMATION_REQUIRED ->
+                "需要明确确认后才能覆盖数据" to "Explicit confirmation is required before overwriting"
+            code == "INVALID_PASSPHRASE" ->
+                "端到端同步口令至少需要 ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} 位字符" to
+                    "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters"
+            code == "REMOTE_NOT_FOUND" ->
+                "未找到加密同步文件 cardstep-sync-v1.enc" to "Encrypted sync file cardstep-sync-v1.enc was not found"
+            code == "DECRYPT_FAILED" ->
+                "同步口令不正确或加密文件已损坏" to "Wrong sync passphrase or corrupted encrypted file"
+            code == "BAD_ENVELOPE" ->
+                "同步数据格式无效或版本不兼容" to "Sync payload format is invalid or unsupported"
+            code == "PAYLOAD_TOO_LARGE" ->
+                "同步文件超过 32 MiB 安全限制" to "Sync payload exceeds the 32 MiB safety limit"
+            code == "SAF_PERMISSION_DENIED" ->
+                "云盘访问权限已失效，请重新绑定文件或目录" to "Cloud storage permission expired; please re-bind"
+            code == "SAF_READ_FAILED" ->
+                "无法读取所选云盘文件，请检查云盘连接与权限" to "Unable to read the selected cloud file"
+            code == "SAF_WRITE_FAILED" ->
+                "无法写入所选云盘文件，请检查写入权限与空间" to "Unable to write to the selected cloud file"
+            code == "SAF_CREATE_FAILED" ->
+                "无法在云盘目录中创建同步文件，请检查目录权限" to "Unable to create sync file in the selected cloud folder"
+            code == "INVALID_URI" ->
+                "云盘绑定路径无效，请重新选择" to "Invalid cloud binding; please re-select"
+            code == "INVALID_URL" ->
+                "WebDAV 地址格式无效" to "Invalid WebDAV URL"
+            code == "HTTPS_REQUIRED" ->
+                "WebDAV 同步强制要求使用 HTTPS 加密连接" to "WebDAV sync strictly requires HTTPS"
+            code == "URL_CREDENTIALS_FORBIDDEN" ->
+                "请勿在 WebDAV 地址中直接嵌入账号或密码" to "Do not embed credentials inside the WebDAV URL"
+            code == "AUTH_FAILED" ->
+                "WebDAV 账号或密码验证失败" to "WebDAV authentication failed"
+            code == "EMPTY_BODY" ->
+                "远端返回空数据，请稍后重试" to "Remote returned an empty response"
+            code == "INVALID_CODE" ->
+                "6 位配对码无效或已过期" to "Invalid or expired 6-digit pairing code"
+            code == "INVALID_PORT" ->
+                "局域网端口需在 1024–65535 之间" to "LAN port must be between 1024 and 65535"
+            code == "INVALID_LAN_HOST" ->
+                "局域网同步仅允许私有 Wi-Fi IPv4 地址" to "LAN sync only permits private Wi-Fi IPv4 addresses"
+            code == "MODE_MISMATCH" ->
+                "同步方向与桌面端当前会话不一致" to "Overwrite direction does not match the Desktop session"
+            code == "SESSION_EXPIRED" ->
+                "局域网配对会话已过期或已使用，请在桌面端重新开启" to "LAN pairing session expired or already used; restart it on Desktop"
+            code == "NETWORK_ERROR" ->
+                "网络连接失败，请检查网络或桌面端状态后重试" to "Network connection failed; check connectivity and retry"
+            code != null && code.startsWith("HTTP_") ->
+                "远端服务返回异常状态，请稍后重试" to "Remote server returned an unexpected status; please retry"
+            else ->
+                "操作未能完成，请检查配置后重试" to "Operation could not be completed; check settings and retry"
+        }
+    }
+}
+
+/**
+ * End-to-end encrypted Direct Overwrite sync client (`CSSYNC01` `cardstep-sync-v1.enc`) across
+ * Cloud Drive SAF (Google Drive / OneDrive / iCloud Drive), HTTPS WebDAV, and LAN Wi-Fi Direct.
+ *
+ * Security & data-safety invariants:
+ * - Locked direct-overwrite mode: every transport uses a two-step Preview -> Confirmed Execute flow.
+ * - Fail-closed confirmation gate: calling any `execute*Overwrite` without `confirmedOverwrite == true`
+ *   throws `CardSyncException("OVERWRITE_CONFIRMATION_REQUIRED", ...)`.
+ * - Every `PULL_OVERWRITE` decrypts & validates the remote envelope first, then takes an automatic
+ *   local pre-overwrite SQLite backup before calling atomic FK-safe `replaceAllFromEnvelope`.
+ * - OkHttpClient is initialized lazily so cold app startup avoids TLS/pool allocation.
  */
 class CardSyncClient(
-    private val httpClient: OkHttpClient = defaultHttpClient(),
+    httpClient: OkHttpClient? = null,
     private val allowLoopbackHttpForTest: Boolean = false,
     private val sleepMs: (Long) -> Unit = { Thread.sleep(it) },
 ) {
+    private val httpClientDelegate = lazy { httpClient ?: defaultHttpClient() }
+    private val httpClient: OkHttpClient get() = httpClientDelegate.value
+
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
     }
 
-    /**
-     * Pull-merge-push encrypted WebDAV sync:
-     * - Requires HTTPS on all production URLs (fail-closed, redirects disabled).
-     * - Fetches `<baseUrl>/cardstep-sync-v1.enc`; 404 initializes the remote object.
-     * - Decrypts `CSSYNC01`, merges deterministically with local SQLite, applies locally, and
-     *   uploads the fresh `CSSYNC01` blob using `If-Match` when an ETag was returned.
-     * - Retries up to 3 times with bounded exponential backoff on HTTP 423 / 503.
-     */
-    fun syncWebDav(
+    /** Evicts idle OkHttp connections under memory pressure without triggering lazy client creation. */
+    fun trimMemory() {
+        if (httpClientDelegate.isInitialized()) {
+            runCatching { httpClientDelegate.value.connectionPool.evictAll() }
+        }
+    }
+
+    // ---- 1. Cloud Drive SAF File Sync (Google Drive / OneDrive / iCloud Drive) --------------
+
+    fun previewCloudOverwrite(
+        context: Context,
+        repository: CardStepRepository,
+        uri: Uri,
+        syncPassphrase: String,
+        direction: SyncOverwriteDirection,
+        targetLabel: String? = null,
+    ): SyncOverwritePreview = previewCloudOverwrite(
+        repository = repository,
+        store = SafCloudSyncFileStore(context, uri, label = targetLabel),
+        syncPassphrase = syncPassphrase,
+        direction = direction,
+    )
+
+    fun previewCloudOverwrite(
+        repository: CardStepRepository,
+        store: CloudSyncFileStore,
+        syncPassphrase: String,
+        direction: SyncOverwriteDirection,
+    ): SyncOverwritePreview {
+        requireValidPassphrase(syncPassphrase)
+        val localCounts = SyncLedgerCounts.fromSnapshot(repository.reload())
+        val remoteBytes = store.readBytesOrNull()
+        if (remoteBytes == null || remoteBytes.isEmpty()) {
+            if (direction == SyncOverwriteDirection.PULL_OVERWRITE) {
+                throw CardSyncException(
+                    "REMOTE_NOT_FOUND",
+                    "No encrypted cardstep-sync-v1.enc file found in the selected cloud target",
+                )
+            }
+            return SyncOverwritePreview(
+                transport = SyncTransport.CLOUD_DRIVE,
+                direction = direction,
+                targetLabel = store.displayLabel,
+                localCounts = localCounts,
+                remoteExists = false,
+            )
+        }
+        val remoteEnvelope = try {
+            decryptAndValidateEnvelope(remoteBytes, syncPassphrase)
+        } catch (e: CardSyncException) {
+            if (direction == SyncOverwriteDirection.PUSH_OVERWRITE) {
+                return SyncOverwritePreview(
+                    transport = SyncTransport.CLOUD_DRIVE,
+                    direction = direction,
+                    targetLabel = store.displayLabel,
+                    localCounts = localCounts,
+                    remoteExists = true,
+                    remoteCounts = null,
+                )
+            }
+            throw e
+        }
+        return SyncOverwritePreview(
+            transport = SyncTransport.CLOUD_DRIVE,
+            direction = direction,
+            targetLabel = store.displayLabel,
+            localCounts = localCounts,
+            remoteExists = true,
+            remoteCounts = SyncLedgerCounts.fromEnvelope(remoteEnvelope),
+            remoteExportedAt = remoteEnvelope.exportedAt,
+            remoteDeviceId = remoteEnvelope.deviceId,
+        )
+    }
+
+    fun executeCloudOverwrite(
+        context: Context,
+        repository: CardStepRepository,
+        deviceId: String,
+        uri: Uri,
+        syncPassphrase: String,
+        direction: SyncOverwriteDirection,
+        confirmedOverwrite: Boolean,
+        targetLabel: String? = null,
+    ): SyncOutcome = executeCloudOverwrite(
+        repository = repository,
+        deviceId = deviceId,
+        store = SafCloudSyncFileStore(context, uri, label = targetLabel),
+        syncPassphrase = syncPassphrase,
+        direction = direction,
+        confirmedOverwrite = confirmedOverwrite,
+    )
+
+    fun executeCloudOverwrite(
+        repository: CardStepRepository,
+        deviceId: String,
+        store: CloudSyncFileStore,
+        syncPassphrase: String,
+        direction: SyncOverwriteDirection,
+        confirmedOverwrite: Boolean,
+    ): SyncOutcome {
+        requireConfirmedOverwrite(confirmedOverwrite)
+        requireValidPassphrase(syncPassphrase)
+
+        return when (direction) {
+            SyncOverwriteDirection.PUSH_OVERWRITE -> {
+                val existed = runCatching { store.readBytesOrNull()?.isNotEmpty() == true }.getOrDefault(false)
+                val localEnvelope = repository.exportSyncEnvelope(deviceId)
+                val encrypted = encryptEnvelope(localEnvelope, syncPassphrase)
+                store.writeBytes(encrypted)
+                SyncOutcome(
+                    cardsCount = localEnvelope.cards.size,
+                    statementsCount = localEnvelope.statements.size,
+                    transactionsCount = localEnvelope.transactions.size,
+                    installmentsCount = localEnvelope.installments.size,
+                    remoteCreated = !existed,
+                    direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                )
+            }
+
+            SyncOverwriteDirection.PULL_OVERWRITE -> {
+                val remoteBytes = store.readBytesOrNull()
+                if (remoteBytes == null || remoteBytes.isEmpty()) {
+                    throw CardSyncException(
+                        "REMOTE_NOT_FOUND",
+                        "No encrypted cardstep-sync-v1.enc file found in the selected cloud target",
+                    )
+                }
+                val remoteEnvelope = decryptAndValidateEnvelope(remoteBytes, syncPassphrase)
+                val backupFile = repository.createPreOverwriteBackup()
+                val applied = repository.replaceAllFromEnvelope(remoteEnvelope)
+                SyncOutcome(
+                    cardsCount = applied.cards.size,
+                    statementsCount = applied.statements.size,
+                    transactionsCount = applied.transactions.size,
+                    installmentsCount = applied.installments.size,
+                    direction = SyncOverwriteDirection.PULL_OVERWRITE,
+                    preOverwriteBackupPath = backupFile.absolutePath,
+                )
+            }
+        }
+    }
+
+    // ---- 2. HTTPS WebDAV Direct Overwrite ---------------------------------------------------
+
+    fun previewWebDavOverwrite(
+        repository: CardStepRepository,
+        baseUrl: String,
+        username: String,
+        password: String,
+        syncPassphrase: String,
+        direction: SyncOverwriteDirection,
+    ): SyncOverwritePreview {
+        val targetUrl = resolveWebDavObjectUrl(baseUrl, allowLoopbackHttpForTest)
+        requireValidPassphrase(syncPassphrase)
+        val authHeader = buildBasicAuthHeader(username, password)
+        val localCounts = SyncLedgerCounts.fromSnapshot(repository.reload())
+        val remoteFetch = fetchWebDavObject(targetUrl, authHeader)
+
+        if (remoteFetch == null) {
+            if (direction == SyncOverwriteDirection.PULL_OVERWRITE) {
+                throw CardSyncException("REMOTE_NOT_FOUND", "Remote cardstep-sync-v1.enc not found (404)")
+            }
+            return SyncOverwritePreview(
+                transport = SyncTransport.WEBDAV,
+                direction = direction,
+                targetLabel = targetUrl.host,
+                localCounts = localCounts,
+                remoteExists = false,
+            )
+        }
+
+        val remoteEnvelope = try {
+            decryptAndValidateEnvelope(remoteFetch.bytes, syncPassphrase)
+        } catch (e: CardSyncException) {
+            if (direction == SyncOverwriteDirection.PUSH_OVERWRITE) {
+                return SyncOverwritePreview(
+                    transport = SyncTransport.WEBDAV,
+                    direction = direction,
+                    targetLabel = targetUrl.host,
+                    localCounts = localCounts,
+                    remoteExists = true,
+                    remoteCounts = null,
+                    remoteEtag = remoteFetch.etag,
+                )
+            }
+            throw e
+        }
+        return SyncOverwritePreview(
+            transport = SyncTransport.WEBDAV,
+            direction = direction,
+            targetLabel = targetUrl.host,
+            localCounts = localCounts,
+            remoteExists = true,
+            remoteCounts = SyncLedgerCounts.fromEnvelope(remoteEnvelope),
+            remoteExportedAt = remoteEnvelope.exportedAt,
+            remoteDeviceId = remoteEnvelope.deviceId,
+            remoteEtag = remoteFetch.etag,
+        )
+    }
+
+    fun executeWebDavOverwrite(
         repository: CardStepRepository,
         deviceId: String,
         baseUrl: String,
         username: String,
         password: String,
         syncPassphrase: String,
+        direction: SyncOverwriteDirection,
+        confirmedOverwrite: Boolean,
     ): SyncOutcome {
+        requireConfirmedOverwrite(confirmedOverwrite)
         val targetUrl = resolveWebDavObjectUrl(baseUrl, allowLoopbackHttpForTest)
-        if (syncPassphrase.length < 4) {
-            throw CardSyncException("INVALID_PASSPHRASE", "Sync passphrase must be at least 4 characters")
-        }
-        val authHeader = if (username.isNotBlank() || password.isNotEmpty()) {
-            Credentials.basic(username, password, Charsets.UTF_8)
-        } else {
-            null
-        }
+        requireValidPassphrase(syncPassphrase)
+        val authHeader = buildBasicAuthHeader(username, password)
 
-        // Pull-merge-push loop: automatically re-pull + merge once on HTTP 412 (ETag conflict).
-        for (conflictAttempt in 0..1) {
-            var remoteBytes: ByteArray? = null
-            var remoteEtag: String? = null
-            var remoteMissing = false
-
-            executeWithRetry {
-                val reqBuilder = Request.Builder().url(targetUrl).get()
-                if (authHeader != null) reqBuilder.header("Authorization", authHeader)
-                httpClient.newCall(reqBuilder.build()).execute().use { res ->
-                    when (res.code) {
-                        200 -> {
-                            val body = res.body ?: throw CardSyncException("EMPTY_BODY", "Empty WebDAV response")
-                            val len = body.contentLength()
-                            if (len > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
-                                throw CardSyncException("PAYLOAD_TOO_LARGE", "Remote sync blob exceeds 32 MiB")
-                            }
-                            val bytes = body.bytes()
-                            if (bytes.size.toLong() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
-                                throw CardSyncException("PAYLOAD_TOO_LARGE", "Remote sync blob exceeds 32 MiB")
-                            }
-                            remoteBytes = bytes
-                            remoteEtag = res.header("ETag")
+        return when (direction) {
+            SyncOverwriteDirection.PUSH_OVERWRITE -> {
+                val localEnvelope = repository.exportSyncEnvelope(deviceId)
+                val encryptedOut = encryptEnvelope(localEnvelope, syncPassphrase)
+                var created = false
+                executeWithRetry {
+                    val putBuilder = Request.Builder()
+                        .url(targetUrl)
+                        .put(encryptedOut.toRequestBody(OCTET_STREAM))
+                    if (authHeader != null) putBuilder.header("Authorization", authHeader)
+                    httpClient.newCall(putBuilder.build()).execute().use { res ->
+                        when (res.code) {
+                            201 -> created = true
+                            in 200..299 -> Unit
+                            401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
+                            423, 503 -> throw RetryableHttpException(res.code)
+                            else -> throw CardSyncException("HTTP_${res.code}", "WebDAV PUT failed with HTTP ${res.code}")
                         }
-                        404 -> remoteMissing = true
-                        401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
-                        423, 503 -> throw RetryableHttpException(res.code)
-                        else -> throw CardSyncException("HTTP_${res.code}", "WebDAV GET failed with HTTP ${res.code}")
                     }
                 }
-            }
-
-            val pulledBytes = remoteBytes
-            val mergedEnvelope = if (pulledBytes != null && pulledBytes.isNotEmpty()) {
-                val plainJson = try {
-                    CardBackupCrypto.decryptSyncBytes(pulledBytes, syncPassphrase)
-                } catch (e: CardCryptoException) {
-                    throw CardSyncException("DECRYPT_FAILED", "Wrong sync passphrase or corrupted remote blob", e)
-                }
-                val remoteEnvelope = try {
-                    json.decodeFromString(CardStepSyncEnvelopeV1.serializer(), String(plainJson, Charsets.UTF_8))
-                } catch (e: Exception) {
-                    throw CardSyncException("BAD_ENVELOPE", "Remote sync envelope JSON is malformed", e)
-                }
-                CardSyncMergeEngine.validateEnvelope(remoteEnvelope)
-                repository.mergeAndApplyEnvelope(remoteEnvelope, deviceId)
-            } else {
-                repository.exportSyncEnvelope(deviceId)
-            }
-
-            val mergedJsonBytes = json.encodeToString(CardStepSyncEnvelopeV1.serializer(), mergedEnvelope)
-                .toByteArray(Charsets.UTF_8)
-            val encryptedOut = CardBackupCrypto.encryptSyncBytes(mergedJsonBytes, syncPassphrase)
-            if (encryptedOut.size.toLong() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
-                throw CardSyncException("PAYLOAD_TOO_LARGE", "Encrypted sync blob exceeds 32 MiB")
-            }
-
-            var preconditionFailed = false
-            executeWithRetry {
-                val putBuilder = Request.Builder()
-                    .url(targetUrl)
-                    .put(encryptedOut.toRequestBody(OCTET_STREAM))
-                if (authHeader != null) putBuilder.header("Authorization", authHeader)
-                if (!remoteEtag.isNullOrBlank()) putBuilder.header("If-Match", remoteEtag!!)
-                httpClient.newCall(putBuilder.build()).execute().use { res ->
-                    when (res.code) {
-                        in 200..299 -> Unit
-                        401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
-                        412 -> preconditionFailed = true
-                        423, 503 -> throw RetryableHttpException(res.code)
-                        else -> throw CardSyncException("HTTP_${res.code}", "WebDAV PUT failed with HTTP ${res.code}")
-                    }
-                }
-            }
-
-            if (!preconditionFailed) {
-                return SyncOutcome(
-                    cardsCount = mergedEnvelope.cards.size,
-                    statementsCount = mergedEnvelope.statements.size,
-                    transactionsCount = mergedEnvelope.transactions.size,
-                    installmentsCount = mergedEnvelope.installments.size,
-                    remoteCreated = remoteMissing,
+                SyncOutcome(
+                    cardsCount = localEnvelope.cards.size,
+                    statementsCount = localEnvelope.statements.size,
+                    transactionsCount = localEnvelope.transactions.size,
+                    installmentsCount = localEnvelope.installments.size,
+                    remoteCreated = created,
+                    direction = SyncOverwriteDirection.PUSH_OVERWRITE,
                 )
             }
-            if (conflictAttempt == 1) {
-                throw CardSyncException("CONFLICT", "Remote sync object changed concurrently; please retry")
+
+            SyncOverwriteDirection.PULL_OVERWRITE -> {
+                val fetched = fetchWebDavObject(targetUrl, authHeader)
+                    ?: throw CardSyncException("REMOTE_NOT_FOUND", "Remote cardstep-sync-v1.enc not found (404)")
+                val remoteEnvelope = decryptAndValidateEnvelope(fetched.bytes, syncPassphrase)
+                val backupFile = repository.createPreOverwriteBackup()
+                val applied = repository.replaceAllFromEnvelope(remoteEnvelope)
+                SyncOutcome(
+                    cardsCount = applied.cards.size,
+                    statementsCount = applied.statements.size,
+                    transactionsCount = applied.transactions.size,
+                    installmentsCount = applied.installments.size,
+                    direction = SyncOverwriteDirection.PULL_OVERWRITE,
+                    preOverwriteBackupPath = backupFile.absolutePath,
+                )
             }
         }
-        throw CardSyncException("CONFLICT", "Remote sync object changed concurrently; please retry")
+    }
+
+    // ---- 3. LAN Wi-Fi Direct Overwrite ------------------------------------------------------
+
+    /**
+     * Validates LAN pairing parameters and computes local ledger counts WITHOUT consuming the
+     * one-time pairing session on Desktop.
+     */
+    fun previewLanOverwrite(
+        repository: CardStepRepository,
+        target: LanPairingTarget,
+        direction: SyncOverwriteDirection,
+    ): SyncOverwritePreview {
+        validateLanTarget(target)
+        val localCounts = SyncLedgerCounts.fromSnapshot(repository.reload())
+        return SyncOverwritePreview(
+            transport = SyncTransport.LAN,
+            direction = direction,
+            targetLabel = "${target.host}:${target.port}",
+            localCounts = localCounts,
+            remoteExists = true,
+            lanTarget = target.copy(direction = direction),
+        )
     }
 
     /**
-     * LAN Wi-Fi Direct exchange (`POST http://<lan-ip>:<port>/api/sync/v1/exchange`):
-     * - Validates RFC1918 private IPv4 (or loopback) and 6-digit pairing code.
-     * - Encrypts local envelope with `CSSYNC01` using the 6-digit pairing code as passphrase.
-     * - Sends `X-CardStep-Pairing: <code>` header and `application/octet-stream` body.
-     * - Decrypts the merged `CSSYNC01` response and applies it atomically to local SQLite.
+     * Executes confirmed LAN direct overwrite (`POST /api/sync/v1/exchange`) sending
+     * `X-CardStep-Pairing: <code>` and `X-CardStep-Mode: push_overwrite | pull_overwrite`.
+     * - `PUSH_OVERWRITE`: uploads local encrypted envelope to overwrite Desktop (phone DB untouched).
+     * - `PULL_OVERWRITE`: decrypts Desktop's response envelope, takes automatic pre-overwrite local
+     *   backup, and calls FK-safe `replaceAllFromEnvelope`.
      */
-    fun exchangeLan(
+    fun executeLanOverwrite(
         repository: CardStepRepository,
         deviceId: String,
         target: LanPairingTarget,
+        direction: SyncOverwriteDirection,
+        confirmedOverwrite: Boolean,
     ): SyncOutcome {
+        requireConfirmedOverwrite(confirmedOverwrite)
         validateLanTarget(target)
+
         val localEnvelope = repository.exportSyncEnvelope(deviceId)
-        val localJson = json.encodeToString(CardStepSyncEnvelopeV1.serializer(), localEnvelope)
-            .toByteArray(Charsets.UTF_8)
-        val requestBlob = CardBackupCrypto.encryptSyncBytes(localJson, target.code)
-        if (requestBlob.size.toLong() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
-            throw CardSyncException("PAYLOAD_TOO_LARGE", "Local sync payload exceeds 32 MiB")
-        }
+        val requestBlob = encryptEnvelope(localEnvelope, target.code)
 
         val url = HttpUrl.Builder()
             .scheme("http")
@@ -200,6 +948,7 @@ class CardSyncClient(
         val request = Request.Builder()
             .url(url)
             .header(HEADER_PAIRING, target.code)
+            .header(HEADER_MODE, direction.wireHeaderValue)
             .post(requestBlob.toRequestBody(OCTET_STREAM))
             .build()
 
@@ -217,8 +966,10 @@ class CardSyncClient(
                         }
                         bytes
                     }
+                    204 -> ByteArray(0)
                     400 -> throw CardSyncException("BAD_ENVELOPE", "Peer rejected sync envelope (400)")
                     401 -> throw CardSyncException("INVALID_CODE", "Invalid or expired 6-digit pairing code (401)")
+                    409 -> throw CardSyncException("MODE_MISMATCH", "Peer rejected overwrite direction (409)")
                     410 -> throw CardSyncException("SESSION_EXPIRED", "Pairing session expired or already used (410)")
                     413 -> throw CardSyncException("PAYLOAD_TOO_LARGE", "Sync payload rejected (>32 MiB)")
                     else -> throw CardSyncException("HTTP_${res.code}", "LAN sync failed with HTTP ${res.code}")
@@ -227,28 +978,120 @@ class CardSyncClient(
         } catch (e: CardSyncException) {
             throw e
         } catch (e: IOException) {
-            throw CardSyncException("NETWORK_ERROR", "Unable to reach LAN peer ${target.host}:${target.port}", e)
+            throw CardSyncException("NETWORK_ERROR", "Unable to reach LAN sync peer", e)
         }
 
-        val plainJson = try {
-            CardBackupCrypto.decryptSyncBytes(responseBytes, target.code)
-        } catch (e: CardCryptoException) {
-            throw CardSyncException("DECRYPT_FAILED", "Unable to decrypt peer response", e)
+        return when (direction) {
+            SyncOverwriteDirection.PUSH_OVERWRITE -> {
+                if (responseBytes.isNotEmpty()) {
+                    // Authenticate response container if peer echoed the applied envelope.
+                    decryptAndValidateEnvelope(responseBytes, target.code)
+                }
+                SyncOutcome(
+                    cardsCount = localEnvelope.cards.size,
+                    statementsCount = localEnvelope.statements.size,
+                    transactionsCount = localEnvelope.transactions.size,
+                    installmentsCount = localEnvelope.installments.size,
+                    direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                )
+            }
+
+            SyncOverwriteDirection.PULL_OVERWRITE -> {
+                if (responseBytes.isEmpty()) {
+                    throw CardSyncException("EMPTY_BODY", "Empty LAN response for pull overwrite")
+                }
+                val remoteEnvelope = decryptAndValidateEnvelope(responseBytes, target.code)
+                val backupFile = repository.createPreOverwriteBackup()
+                val applied = repository.replaceAllFromEnvelope(remoteEnvelope)
+                SyncOutcome(
+                    cardsCount = applied.cards.size,
+                    statementsCount = applied.statements.size,
+                    transactionsCount = applied.transactions.size,
+                    installmentsCount = applied.installments.size,
+                    direction = SyncOverwriteDirection.PULL_OVERWRITE,
+                    preOverwriteBackupPath = backupFile.absolutePath,
+                )
+            }
         }
-        val mergedRemote = try {
+    }
+
+    // ---- Internal Helpers -------------------------------------------------------------------
+
+    private data class RemoteObject(val bytes: ByteArray, val etag: String?)
+
+    private fun fetchWebDavObject(targetUrl: HttpUrl, authHeader: String?): RemoteObject? {
+        var result: RemoteObject? = null
+        executeWithRetry {
+            val reqBuilder = Request.Builder().url(targetUrl).get()
+            if (authHeader != null) reqBuilder.header("Authorization", authHeader)
+            httpClient.newCall(reqBuilder.build()).execute().use { res ->
+                when (res.code) {
+                    200 -> {
+                        val body = res.body ?: throw CardSyncException("EMPTY_BODY", "Empty WebDAV response")
+                        val len = body.contentLength()
+                        if (len > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
+                            throw CardSyncException("PAYLOAD_TOO_LARGE", "Remote sync blob exceeds 32 MiB")
+                        }
+                        val bytes = body.bytes()
+                        if (bytes.size.toLong() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
+                            throw CardSyncException("PAYLOAD_TOO_LARGE", "Remote sync blob exceeds 32 MiB")
+                        }
+                        result = if (bytes.isEmpty()) null else RemoteObject(bytes, res.header("ETag"))
+                    }
+                    404 -> result = null
+                    401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
+                    423, 503 -> throw RetryableHttpException(res.code)
+                    else -> throw CardSyncException("HTTP_${res.code}", "WebDAV GET failed with HTTP ${res.code}")
+                }
+            }
+        }
+        return result
+    }
+
+    private fun encryptEnvelope(envelope: CardStepSyncEnvelopeV1, passphrase: String): ByteArray {
+        val jsonBytes = json.encodeToString(CardStepSyncEnvelopeV1.serializer(), envelope)
+            .toByteArray(Charsets.UTF_8)
+        val encrypted = CardBackupCrypto.encryptSyncBytes(jsonBytes, passphrase)
+        if (encrypted.size.toLong() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
+            throw CardSyncException("PAYLOAD_TOO_LARGE", "Encrypted sync blob exceeds 32 MiB")
+        }
+        return encrypted
+    }
+
+    private fun decryptAndValidateEnvelope(blob: ByteArray, passphrase: String): CardStepSyncEnvelopeV1 {
+        val plainJson = try {
+            CardBackupCrypto.decryptSyncBytes(blob, passphrase)
+        } catch (e: CardCryptoException) {
+            throw CardSyncException("DECRYPT_FAILED", "Wrong sync passphrase or corrupted sync blob", e)
+        }
+        val envelope = try {
             json.decodeFromString(CardStepSyncEnvelopeV1.serializer(), String(plainJson, Charsets.UTF_8))
         } catch (e: Exception) {
-            throw CardSyncException("BAD_ENVELOPE", "Malformed merged envelope from peer", e)
+            throw CardSyncException("BAD_ENVELOPE", "Sync envelope JSON is malformed", e)
         }
-        CardSyncMergeEngine.validateEnvelope(mergedRemote)
-        val applied = repository.mergeAndApplyEnvelope(mergedRemote, deviceId)
-        return SyncOutcome(
-            cardsCount = applied.cards.size,
-            statementsCount = applied.statements.size,
-            transactionsCount = applied.transactions.size,
-            installmentsCount = applied.installments.size,
-        )
+        try {
+            CardSyncMergeEngine.validateEnvelope(envelope)
+        } catch (e: IllegalArgumentException) {
+            throw CardSyncException("BAD_ENVELOPE", e.message ?: "Invalid sync envelope", e)
+        }
+        return envelope
     }
+
+    private fun requireValidPassphrase(passphrase: String) {
+        if (passphrase.length < CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            throw CardSyncException(
+                "INVALID_PASSPHRASE",
+                "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters",
+            )
+        }
+    }
+
+    private fun buildBasicAuthHeader(username: String, password: String): String? =
+        if (username.isNotBlank() || password.isNotEmpty()) {
+            Credentials.basic(username, password, Charsets.UTF_8)
+        } else {
+            null
+        }
 
     private class RetryableHttpException(val statusCode: Int) : Exception("HTTP $statusCode")
 
@@ -263,6 +1106,8 @@ class CardSyncClient(
                 if (attempt < delays.size) {
                     sleepMs(delays[attempt])
                 }
+            } catch (e: IOException) {
+                throw CardSyncException("NETWORK_ERROR", "WebDAV network request failed", e)
             }
         }
         throw CardSyncException(
@@ -272,10 +1117,24 @@ class CardSyncClient(
     }
 
     companion object {
-        const val WEBDAV_OBJECT_NAME = "cardstep-sync-v1.enc"
+        const val SYNC_OBJECT_NAME = "cardstep-sync-v1.enc"
+        const val CLOUD_SYNC_SUBDIR_NAME = "CardStepSync"
+        const val WEBDAV_OBJECT_NAME = SYNC_OBJECT_NAME
         const val HEADER_PAIRING = "X-CardStep-Pairing"
+        const val HEADER_MODE = "X-CardStep-Mode"
+        const val ERROR_OVERWRITE_CONFIRMATION_REQUIRED = "OVERWRITE_CONFIRMATION_REQUIRED"
+
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
         private val PAIRING_CODE_REGEX = Regex("^\\d{6}$")
+
+        fun requireConfirmedOverwrite(confirmedOverwrite: Boolean) {
+            if (!confirmedOverwrite) {
+                throw CardSyncException(
+                    ERROR_OVERWRITE_CONFIRMATION_REQUIRED,
+                    "Explicit user overwrite confirmation is required before modifying data",
+                )
+            }
+        }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .followRedirects(false)
@@ -331,7 +1190,13 @@ class CardSyncClient(
                 b0 == 127
         }
 
-        /** Parses `cardstep://pair?host=<ip>&port=<port>&code=<6digits>` or `cardstep://lan-sync?...`. */
+        /**
+         * Parses `cardstep://pair?host=<ip>&port=<port>&code=<6digits>[&mode=send_overwrite|receive_overwrite]`.
+         * Mapping from Desktop QR perspective to Android client action:
+         * - `mode=send_overwrite` (Desktop sends to overwrite phone) -> `PULL_OVERWRITE`
+         * - `mode=receive_overwrite` (Desktop receives phone data) -> `PUSH_OVERWRITE`
+         * - `mode=pull_overwrite` / `mode=push_overwrite` also accepted directly.
+         */
         fun parsePairingUri(uri: String): LanPairingTarget? {
             val trimmed = uri.trim()
             if (!trimmed.startsWith("cardstep://", ignoreCase = true)) return null
@@ -340,7 +1205,14 @@ class CardSyncClient(
             val host = parsed.queryParameter("host")?.trim().orEmpty()
             val port = parsed.queryParameter("port")?.trim()?.toIntOrNull() ?: return null
             val code = parsed.queryParameter("code")?.trim().orEmpty()
-            val target = LanPairingTarget(host, port, code)
+            val rawMode = parsed.queryParameter("mode")?.trim()?.lowercase().orEmpty()
+            val direction = when (rawMode) {
+                "" -> null
+                "send_overwrite", "pull_overwrite" -> SyncOverwriteDirection.PULL_OVERWRITE
+                "receive_overwrite", "push_overwrite" -> SyncOverwriteDirection.PUSH_OVERWRITE
+                else -> null
+            }
+            val target = LanPairingTarget(host, port, code, direction)
             return runCatching { validateLanTarget(target); target }.getOrNull()
         }
     }

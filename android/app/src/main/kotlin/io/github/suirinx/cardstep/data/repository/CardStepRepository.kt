@@ -26,6 +26,9 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -122,6 +125,14 @@ class CardStepRepository(
 
     fun close() = synchronized(dbLock) {
         closeHelperLocked()
+    }
+
+    /** Releases unused SQLite page cache memory when the app is under memory pressure. */
+    fun shrinkMemory() = synchronized(dbLock) {
+        val helper = dbHelper ?: return@synchronized
+        runCatching {
+            helper.readableDatabase.execSQL("PRAGMA shrink_memory")
+        }
     }
 
     // ---- Cards ------------------------------------------------------------------------------
@@ -352,6 +363,112 @@ class CardStepRepository(
         )
     }
 
+    /**
+     * Atomically replaces ALL local ledger tables with [envelope] inside a single SQLite
+     * transaction with `PRAGMA foreign_keys = ON`.
+     * - Validates envelope schema version & appId first.
+     * - Deletes child tables before parent tables (`card_transactions`, `card_statements`,
+     *   `installment_plans`, `reminder_dismissals`, `credit_cards`).
+     * - Inserts parent tables before child tables (`credit_cards`, `card_statements`,
+     *   `card_transactions`, `installment_plans`, `reminder_dismissals`).
+     * - Runs `PRAGMA foreign_key_check` before commit and rolls back fail-closed if non-empty.
+     */
+    fun replaceAllFromEnvelope(envelope: CardStepSyncEnvelopeV1): LedgerSnapshot =
+        synchronized(dbLock) {
+            CardSyncMergeEngine.validateEnvelope(envelope)
+            val helper = requireHealthyHelperLocked()
+            val db = helper.writableDatabase
+            db.setForeignKeyConstraintsEnabled(true)
+            replaceAllLocked(
+                db = db,
+                snap = LedgerSnapshot(
+                    cards = envelope.cards,
+                    statements = envelope.statements,
+                    transactions = envelope.transactions,
+                    installments = envelope.installments,
+                    dismissals = envelope.dismissals,
+                ),
+            )
+            readSnapshotLocked(db).also { _snapshot.value = it }
+        }
+
+    /**
+     * Safely checkpoints WAL and copies the current SQLite database into
+     * `<filesDir>/pre_overwrite_backups/pre-overwrite-YYYYMMDD-HHmmss.db` BEFORE any
+     * pull-overwrite mutates local data, retaining the 5 most recent backups.
+     */
+    fun createPreOverwriteBackup(targetContext: Context = context): File {
+        val backupDir = File(targetContext.filesDir, PRE_OVERWRITE_BACKUP_DIR).apply { mkdirs() }
+        val tempFile = File.createTempFile("bkp", ".db", backupDir)
+        try {
+            synchronized(dbLock) {
+                val helper = requireHealthyHelperLocked()
+                val db = helper.writableDatabase
+                db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+                databaseFile().copyTo(tempFile, overwrite = true)
+            }
+            // Convert staged copy to self-contained DELETE journal mode (no -wal/-shm sidecars).
+            SQLiteDatabase.openDatabase(tempFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { copyDb ->
+                copyDb.rawQuery("PRAGMA journal_mode = DELETE", null).use { it.moveToFirst() }
+            }
+            for (suffix in listOf("-wal", "-shm", "-journal")) {
+                File(tempFile.path + suffix).delete()
+            }
+            val destFile = allocatePreOverwriteBackupFile(backupDir)
+            if (!tempFile.renameTo(destFile)) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }
+            prunePreOverwriteBackups(backupDir, keepFile = destFile)
+            return destFile
+        } finally {
+            if (tempFile.exists()) tempFile.delete()
+            for (suffix in listOf("-wal", "-shm", "-journal")) {
+                File(tempFile.path + suffix).delete()
+            }
+        }
+    }
+
+    fun listPreOverwriteBackups(targetContext: Context = context): List<File> {
+        val backupDir = File(targetContext.filesDir, PRE_OVERWRITE_BACKUP_DIR)
+        if (!backupDir.isDirectory) return emptyList()
+        return backupDir.listFiles { file ->
+            file.isFile && file.name.startsWith(PRE_OVERWRITE_PREFIX) && file.name.endsWith(".db")
+        }?.sortedByDescending { it.name.removeSuffix(".db") }.orEmpty()
+    }
+
+    private fun allocatePreOverwriteBackupFile(backupDir: File): File {
+        val stamp = LocalDateTime.now().format(PRE_OVERWRITE_STAMP_FMT)
+        val stem = "$PRE_OVERWRITE_PREFIX$stamp"
+        val sameSecondFiles = backupDir.listFiles { file ->
+            file.isFile && file.name.startsWith(stem) && file.name.endsWith(".db")
+        }.orEmpty()
+        if (sameSecondFiles.isEmpty()) {
+            return File(backupDir, "$stem.db")
+        }
+        val maxSuffix = sameSecondFiles.maxOfOrNull { f ->
+            val rest = f.name.removeSuffix(".db").removePrefix(stem)
+            if (rest.startsWith("-")) rest.drop(1).toIntOrNull() ?: 0 else 0
+        } ?: 0
+        val next = maxSuffix + 1
+        return File(backupDir, "$stem-${"%02d".format(Locale.ROOT, next)}.db")
+    }
+
+    private fun prunePreOverwriteBackups(backupDir: File, keepFile: File? = null) {
+        val existing = backupDir.listFiles { file ->
+            file.isFile && file.name.startsWith(PRE_OVERWRITE_PREFIX) && file.name.endsWith(".db")
+        }?.sortedByDescending { it.name.removeSuffix(".db") }.orEmpty()
+        if (existing.size > MAX_PRE_OVERWRITE_BACKUPS) {
+            existing.drop(MAX_PRE_OVERWRITE_BACKUPS).forEach { old ->
+                if (keepFile != null && old.absolutePath == keepFile.absolutePath) return@forEach
+                old.delete()
+                for (suffix in listOf("-wal", "-shm", "-journal")) {
+                    File(old.path + suffix).delete()
+                }
+            }
+        }
+    }
+
     /** Atomically replaces the local tables with the deterministically merged snapshot. */
     fun mergeAndApplyEnvelope(remote: CardStepSyncEnvelopeV1, deviceId: String): CardStepSyncEnvelopeV1 =
         synchronized(dbLock) {
@@ -369,7 +486,7 @@ class CardStepRepository(
                     dismissals = remote.dismissals,
                 ),
             )
-            applySnapshotLocked(db, merged)
+            replaceAllLocked(db, merged)
             _snapshot.value = readSnapshotLocked(db)
             CardStepSyncEnvelopeV1(
                 schemaVersion = 1,
@@ -384,35 +501,60 @@ class CardStepRepository(
             )
         }
 
-    private fun applySnapshotLocked(db: SQLiteDatabase, snap: LedgerSnapshot) {
+    private fun replaceAllLocked(db: SQLiteDatabase, snap: LedgerSnapshot) {
         db.transaction {
-            // Clear self-referencing & cross-table FKs before bulk delete
+            // Delete child tables first; clear self-referencing & cross-table FKs before bulk delete
             execSQL("UPDATE card_transactions SET reverses_tx_id = NULL, statement_id = NULL")
             delete("card_transactions", null, null)
             delete("card_statements", null, null)
             delete("installment_plans", null, null)
-            delete("credit_cards", null, null)
             delete("reminder_dismissals", null, null)
+            delete("credit_cards", null, null)
 
-            // Insert in FK order: cards -> statements -> non-reversal tx -> reversal tx -> installments -> dismissals
+            // Insert parents first: credit_cards -> card_statements -> card_transactions (FK-ordered)
+            // -> installment_plans -> reminder_dismissals
             for (c in snap.cards) {
                 insertOrThrow("credit_cards", null, c.toContentValues())
             }
             for (s in snap.statements) {
                 insertOrThrow("card_statements", null, s.toContentValues())
             }
-            val (originals, reversals) = snap.transactions.partition { it.reversesTxId == null }
-            for (t in originals) {
-                insertOrThrow("card_transactions", null, t.toContentValues())
+            val insertedTxIds = HashSet<String>(snap.transactions.size)
+            val pendingTx = ArrayList(snap.transactions)
+            var progressed = true
+            while (pendingTx.isNotEmpty() && progressed) {
+                progressed = false
+                val iter = pendingTx.iterator()
+                while (iter.hasNext()) {
+                    val t = iter.next()
+                    val rev = t.reversesTxId
+                    if (rev == null || rev in insertedTxIds) {
+                        insertOrThrow("card_transactions", null, t.toContentValues())
+                        insertedTxIds += t.id
+                        iter.remove()
+                        progressed = true
+                    }
+                }
             }
-            for (t in reversals) {
+            // Any remaining tx (e.g. broken reverses_tx_id) will fail FK enforcement and roll back.
+            for (t in pendingTx) {
                 insertOrThrow("card_transactions", null, t.toContentValues())
             }
             for (p in snap.installments) {
                 insertOrThrow("installment_plans", null, p.toContentValues())
             }
             for (d in snap.dismissals) {
-                insertDismissalLocked(this, d.dedupeKey, d.dismissedAt)
+                val cv = ContentValues().apply {
+                    put("dedupe_key", d.dedupeKey)
+                    put("dismissed_at", d.dismissedAt)
+                }
+                insertWithOnConflict("reminder_dismissals", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            rawQuery("PRAGMA foreign_key_check", null).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val badTable = cursor.getString(0)
+                    throw IllegalStateException("Foreign key check failed on table: $badTable")
+                }
             }
         }
     }
@@ -743,4 +885,11 @@ class CardStepRepository(
         createdAt = getString(getColumnIndexOrThrow("created_at")),
         updatedAt = getString(getColumnIndexOrThrow("updated_at")),
     )
+
+    companion object {
+        const val PRE_OVERWRITE_BACKUP_DIR = "pre_overwrite_backups"
+        const val PRE_OVERWRITE_PREFIX = "pre-overwrite-"
+        const val MAX_PRE_OVERWRITE_BACKUPS = 5
+        private val PRE_OVERWRITE_STAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.ROOT)
+    }
 }

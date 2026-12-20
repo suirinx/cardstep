@@ -24,6 +24,8 @@ class CardStepDbHelper(
         super.onConfigure(db)
         db.setForeignKeyConstraintsEnabled(true)
         db.enableWriteAheadLogging()
+        db.execSQL("PRAGMA cache_size = -4000")
+        db.execSQL("PRAGMA temp_store = MEMORY")
     }
 
     override fun onCreate(db: SQLiteDatabase) {

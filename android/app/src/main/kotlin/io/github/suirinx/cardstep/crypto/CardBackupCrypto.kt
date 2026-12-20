@@ -61,6 +61,7 @@ object CardBackupCrypto {
     const val BACKUP_HKDF_INFO = "cardstep-v1-csbackup-file-key"
     const val SYNC_MAGIC = "CSSYNC01"
     const val SYNC_HKDF_INFO = "cardstep-v1-sync-key"
+    const val MIN_PASSPHRASE_LENGTH = 6
 
     const val CHUNK_SIZE = 64 * 1024
     const val MAX_HEADER_BYTES = 64 * 1024

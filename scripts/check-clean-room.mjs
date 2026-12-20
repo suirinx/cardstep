@@ -16,7 +16,7 @@ const SKIP_DIR_NAMES = new Set(['.git', 'node_modules', 'coverage', '.gradle', '
 const SKIP_REL_DIRS = new Set(['out', 'release', 'dist', 'desktop/out', 'desktop/release', 'desktop/dist'])
 
 const BINARY_EXTS = new Set([
-  '.png', '.jpg', '.jpeg', '.webp', '.ico', '.gif', '.bmp',
+  '.png', '.jpg', '.jpeg', '.webp', '.ico', '.icns', '.gif', '.bmp',
   '.jar', '.zip', '.tar', '.gz', '.apk', '.aab',
   '.woff', '.woff2', '.ttf', '.otf',
   '.exe', '.dll', '.so', '.pdf', '.enc'

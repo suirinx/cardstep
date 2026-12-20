@@ -5,6 +5,10 @@ copyright: Copyright © 2026 CardStep Contributors
 # Portable overrides this via `-c.compression=normal` for fast cold extraction.
 compression: maximum
 asar: true
+electronLanguages:
+  - en
+  - en-US
+  - zh-CN
 afterPack: scripts/prune-locales.cjs
 directories:
   buildResources: resources
@@ -14,6 +18,8 @@ files:
   - '!src/*'
   - '!tests/*'
   - '!scripts/*'
+  - '!build/*'
+  - '!resources/icon.icns'
   - '!node_modules/**/*'
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json,vitest.config.ts,electron.vite.config.ts}'
   - 'out/**/*'
@@ -41,3 +47,19 @@ nsis:
   artifactName: '${productName}-Setup-${version}.${ext}'
 portable:
   artifactName: '${productName}-${version}-portable.${ext}'
+mac:
+  icon: resources/icon.icns
+  category: public.app-category.finance
+  # CI packages ad-hoc macOS bundles (identity: null); scripts/prune-locales.cjs applies
+  # build/entitlements.mac.plist and verifies --deep --strict integrity on macos-latest.
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  identity: null
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  artifactName: '${productName}-${version}-mac-${arch}.${ext}'

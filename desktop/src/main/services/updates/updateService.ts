@@ -77,11 +77,29 @@ function assertAllowedGithubUrl(url: string): void {
   }
 }
 
+export function resolveExpectedReleaseAssetName(
+  version: string,
+  installKind: InstallKind,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch
+): string {
+  if (platform === 'darwin') {
+    return arch === 'arm64'
+      ? `CardStep-${version}-mac-arm64.dmg`
+      : `CardStep-${version}-mac-x64.dmg`
+  }
+  return installKind === 'portable'
+    ? `CardStep-${version}-portable.exe`
+    : `CardStep-Setup-${version}.exe`
+}
+
 export interface UpdateServiceDeps {
   fetchFn?: typeof fetch
   updatesDir: string
   currentVersion?: string
   installKind: InstallKind
+  platform?: NodeJS.Platform
+  arch?: string
   openPath: (targetPath: string) => Promise<void>
   showItemInFolder: (targetPath: string) => void
   openExternal: (url: string) => Promise<void>
@@ -92,6 +110,8 @@ export class UpdateService {
   private readonly updatesDir: string
   private readonly currentVersion: string
   private readonly installKind: InstallKind
+  private readonly platform: NodeJS.Platform
+  private readonly arch: string
   private readonly openPath: (targetPath: string) => Promise<void>
   private readonly showItemInFolder: (targetPath: string) => void
   private readonly openExternal: (url: string) => Promise<void>
@@ -110,6 +130,8 @@ export class UpdateService {
     this.updatesDir = path.resolve(deps.updatesDir)
     this.currentVersion = deps.currentVersion ?? APP_VERSION
     this.installKind = deps.installKind
+    this.platform = deps.platform ?? process.platform
+    this.arch = deps.arch ?? process.arch
     this.openPath = deps.openPath
     this.showItemInFolder = deps.showItemInFolder
     this.openExternal = deps.openExternal
@@ -158,9 +180,7 @@ export class UpdateService {
     const expectedName =
       latestVersion === null
         ? null
-        : this.installKind === 'portable'
-          ? `CardStep-${latestVersion}-portable.exe`
-          : `CardStep-Setup-${latestVersion}.exe`
+        : resolveExpectedReleaseAssetName(latestVersion, this.installKind, this.platform, this.arch)
 
     const matchedAsset =
       expectedName !== null

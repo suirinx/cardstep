@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   BarChart3,
   Edit3,
@@ -32,8 +32,13 @@ import { Badge, type BadgeTone } from '../components/common/Badge'
 import { ConfirmDialog } from '../components/common/ConfirmDialog'
 import { Modal } from '../components/common/Modal'
 import { Money } from '../components/common/Money'
-import { StatementFormModal } from '../components/forms/StatementFormModal'
-import { TxFormModal } from '../components/forms/TxFormModal'
+
+const StatementFormModal = lazy(() =>
+  import('../components/forms/StatementFormModal').then((m) => ({ default: m.StatementFormModal }))
+)
+const TxFormModal = lazy(() =>
+  import('../components/forms/TxFormModal').then((m) => ({ default: m.TxFormModal }))
+)
 
 function statementTone(status: StatementView['displayStatus']): BadgeTone {
   switch (status) {
@@ -694,17 +699,25 @@ export function LedgerView() {
         )}
       </section>
 
-      <TxFormModal
-        open={txModalOpen}
-        onClose={() => setTxModalOpen(false)}
-        onSaved={() => void loadTransactions()}
-      />
+      {txModalOpen && (
+        <Suspense fallback={null}>
+          <TxFormModal
+            open={txModalOpen}
+            onClose={() => setTxModalOpen(false)}
+            onSaved={() => void loadTransactions()}
+          />
+        </Suspense>
+      )}
 
-      <StatementFormModal
-        open={stmtModalOpen}
-        editingStatement={editingStmt}
-        onClose={() => setStmtModalOpen(false)}
-      />
+      {stmtModalOpen && (
+        <Suspense fallback={null}>
+          <StatementFormModal
+            open={stmtModalOpen}
+            editingStatement={editingStmt}
+            onClose={() => setStmtModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <Modal
         open={Boolean(reversingTx)}

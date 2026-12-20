@@ -138,6 +138,9 @@ export class SqliteEngine implements BackupDbPort {
       opened.exec('PRAGMA journal_mode = WAL;')
       opened.exec('PRAGMA synchronous = FULL;')
       opened.exec('PRAGMA foreign_keys = ON;')
+      opened.exec('PRAGMA cache_size = -8000;')
+      opened.exec('PRAGMA temp_store = MEMORY;')
+      opened.exec('PRAGMA wal_autocheckpoint = 1000;')
       opened.exec(SCHEMA_V1_SQL)
       opened.exec(`PRAGMA user_version = ${SCHEMA_USER_VERSION};`)
 
@@ -235,6 +238,20 @@ export class SqliteEngine implements BackupDbPort {
 
   reopenAfterSwap(): void {
     this.open()
+  }
+
+  /**
+   * Releases SQLite page cache and refreshes query planner statistics when the window
+   * is minimized or hidden to keep background RAM usage low.
+   */
+  trimIdleMemory(): void {
+    if (!this.db || this.state.mode !== 'ok') return
+    try {
+      this.db.exec('PRAGMA optimize;')
+      this.db.exec('PRAGMA shrink_memory;')
+    } catch {
+      // Best-effort idle memory release; never disrupt runtime.
+    }
   }
 
   close(): void {

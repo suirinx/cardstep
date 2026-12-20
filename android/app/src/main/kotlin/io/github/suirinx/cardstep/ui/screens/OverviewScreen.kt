@@ -21,16 +21,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddCard
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CreditCard
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.Payments
-import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -56,6 +46,7 @@ import io.github.suirinx.cardstep.data.model.CreditCard
 import io.github.suirinx.cardstep.data.repository.AppLocale
 import io.github.suirinx.cardstep.domain.PrivacyFormatters
 import io.github.suirinx.cardstep.notifications.ReminderKind
+import io.github.suirinx.cardstep.ui.components.CardStepIcons
 import io.github.suirinx.cardstep.ui.components.EmptyPlaceholder
 import io.github.suirinx.cardstep.ui.components.SectionCard
 import io.github.suirinx.cardstep.ui.components.StatusPill
@@ -113,7 +104,7 @@ fun OverviewScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.NotificationsActive,
+                            imageVector = CardStepIcons.NotificationsActive,
                             contentDescription = null,
                             tint = tint,
                             modifier = Modifier.size(22.dp),
@@ -160,7 +151,7 @@ fun OverviewScreen(
                             modifier = Modifier.testTag("btn_dismiss_due_banner"),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Close,
+                                imageVector = CardStepIcons.Close,
                                 contentDescription = if (isZh) "关闭提醒" else "Dismiss reminder",
                                 tint = tint,
                                 modifier = Modifier.size(18.dp),
@@ -287,7 +278,7 @@ fun OverviewScreen(
                         contentColor = colors.onAccent,
                     ),
                 ) {
-                    Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(CardStepIcons.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(if (isZh) "记一笔" else "Record")
                 }
@@ -299,7 +290,7 @@ fun OverviewScreen(
                     border = BorderStroke(1.dp, colors.accentBorder),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.accentText),
                 ) {
-                    Icon(Icons.Rounded.Payments, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(CardStepIcons.Payments, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(if (isZh) "还账单" else "Repay")
                 }
@@ -311,7 +302,7 @@ fun OverviewScreen(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 ) {
                     Icon(
-                        Icons.Rounded.AddCard,
+                        CardStepIcons.AddCard,
                         contentDescription = if (isZh) "添加卡片" else "Add card",
                         modifier = Modifier.size(20.dp),
                     )
@@ -323,7 +314,7 @@ fun OverviewScreen(
         item(key = "grace_advisor") {
             if (state.graceRanked.isEmpty()) {
                 EmptyPlaceholder(
-                    icon = Icons.Rounded.CreditCard,
+                    icon = CardStepIcons.CreditCard,
                     title = if (isZh) "尚未添加信用卡" else "No credit cards yet",
                     subtitle = if (isZh) {
                         "添加您的第一张卡片后，即可查看免息期推荐、还款日倒计时与年费进度。"
@@ -344,7 +335,7 @@ fun OverviewScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
+                                imageVector = CardStepIcons.AutoAwesome,
                                 contentDescription = null,
                                 tint = colors.accentText,
                                 modifier = Modifier.size(20.dp),
@@ -424,7 +415,7 @@ fun OverviewScreen(
                                 color = colors.accentText,
                             )
                             Icon(
-                                imageVector = if (expandGrace) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                imageVector = if (expandGrace) CardStepIcons.ExpandLess else CardStepIcons.ExpandMore,
                                 contentDescription = null,
                                 tint = colors.accentText,
                                 modifier = Modifier.size(18.dp),

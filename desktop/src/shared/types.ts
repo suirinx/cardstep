@@ -6,6 +6,7 @@ export const APP_ID = 'io.github.suirinx.cardstep'
 export const APP_VERSION = '1.0.0'
 export const SCHEMA_VERSION = 1
 export const PRIVACY_CANARY = '8362517'
+export const MIN_PASSPHRASE_LENGTH = 6
 
 export const CURRENCIES = ['CNY', 'USD', 'HKD', 'EUR', 'GBP', 'JPY'] as const
 export type CurrencyCode = (typeof CURRENCIES)[number]
@@ -258,6 +259,8 @@ export interface DashboardSnapshot {
   cards: CardView[]
   statements: StatementView[]
   installments: InstallmentView[]
+  /** Total persisted transaction rows (matches sync envelope transaction count). */
+  totalTransactionCount: number
   totals: CurrencyTotals[]
   gracePicks: GracePick[]
   dueAlerts: DueAlert[]
@@ -327,6 +330,31 @@ export interface BootstrapInfo {
   storage: StorageState
 }
 
+export type CloudDriveProvider = 'google_drive' | 'onedrive' | 'icloud_drive' | 'custom'
+
+export interface DetectedCloudFolder {
+  provider: Exclude<CloudDriveProvider, 'custom'>
+  label: string
+  rootPath: string
+  syncDirPath: string
+  syncFilePath: string
+  remoteExists: boolean
+}
+
+export interface CloudFolderStatus {
+  configured: boolean
+  provider: CloudDriveProvider | null
+  rootPath: string
+  syncFilePath: string
+  hasPassphrase: boolean
+  remoteExists: boolean
+  lastSyncAt: string | null
+  lastResult: 'never' | 'ok' | 'error'
+  lastErrorCode: string | null
+  /** True when OS-level credential encryption is available. */
+  secureStorageAvailable: boolean
+}
+
 export interface WebdavStatus {
   configured: boolean
   url: string
@@ -340,13 +368,38 @@ export interface WebdavStatus {
   secureStorageAvailable: boolean
 }
 
+export type SyncOverwriteDirection = 'push_overwrite' | 'pull_overwrite'
+export type SyncTransportKind = 'cloud_folder' | 'webdav' | 'lan'
+export type LanSyncMode = 'send_overwrite' | 'receive_overwrite'
+
+export interface SyncEntityCounts {
+  cards: number
+  statements: number
+  transactions: number
+  installments: number
+}
+
+export interface SyncOverwritePreview {
+  direction: SyncOverwriteDirection
+  transport: SyncTransportKind
+  targetLabel: string
+  localCounts: SyncEntityCounts
+  remoteExists: boolean
+  remoteExportedAt: string | null
+  remoteCounts: SyncEntityCounts | null
+  previewToken: string
+  requiresConfirmation: true
+}
+
 export interface SyncReport {
   pulled: boolean
   pushed: boolean
+  direction?: SyncOverwriteDirection
   cards: number
   transactions: number
   statements: number
   installments: number
+  backupFileName?: string | null
   finishedAt: string
 }
 
@@ -354,6 +407,7 @@ export interface LanSessionInfo {
   host: string
   port: number
   code: string
+  mode: LanSyncMode
   qrText: string
   /** Row-major QR modules (true = dark). */
   qrModules: boolean[][]

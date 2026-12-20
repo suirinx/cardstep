@@ -15,6 +15,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.core.content.ContextCompat
 import androidx.core.os.LocaleListCompat
 import androidx.core.view.WindowCompat
@@ -91,6 +92,8 @@ class MainActivity : AppCompatActivity() {
 
             LaunchedEffect(Unit) {
                 container.boot()
+                // Defer non-critical WorkManager scheduling until after the first UI frame renders.
+                withFrameNanos { }
                 withContext(Dispatchers.IO) {
                     CardReminderWorker.schedule(applicationContext)
                 }

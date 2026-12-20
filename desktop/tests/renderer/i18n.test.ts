@@ -87,6 +87,7 @@ describe('i18n dictionaries (zh-CN & en)', () => {
       'AUTH_FAILED',
       'REMOTE_BUSY',
       'NOT_CONFIGURED',
+      'OVERWRITE_CONFIRMATION_REQUIRED',
       'SECURE_STORAGE_UNAVAILABLE',
       'CHECKSUM_MISMATCH',
       'NO_UPDATE',

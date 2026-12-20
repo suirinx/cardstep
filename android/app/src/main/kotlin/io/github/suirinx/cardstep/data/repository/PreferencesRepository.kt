@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import io.github.suirinx.cardstep.crypto.AndroidKeystoreSecretCipher
+import io.github.suirinx.cardstep.crypto.CardBackupCrypto
 import io.github.suirinx.cardstep.crypto.SecretCipher
 import io.github.suirinx.cardstep.domain.CardTime
 import io.github.suirinx.cardstep.security.PinEnvelopeStorage
@@ -40,6 +41,11 @@ data class CardStepPreferences(
     val pinLockEnabled: Boolean = false,
     val biometricLockEnabled: Boolean = false,
     val remindersEnabled: Boolean = true,
+    val cloudSyncUri: String = "",
+    val cloudSyncLabel: String = "",
+    val cloudSyncIsTree: Boolean = false,
+    val cloudSyncProvider: String = "",
+    val hasCloudSyncPassphrase: Boolean = false,
     val webDavUrl: String = "",
     val webDavUsername: String = "",
     val hasWebDavPassword: Boolean = false,
@@ -81,6 +87,11 @@ class PreferencesRepository(
         pinLockEnabled = prefs.getBoolean(KEY_PIN_LOCK, false),
         biometricLockEnabled = prefs.getBoolean(KEY_BIOMETRIC_LOCK, false),
         remindersEnabled = prefs.getBoolean(KEY_REMINDERS, true),
+        cloudSyncUri = prefs.getString(KEY_CLOUD_SYNC_URI, "").orEmpty(),
+        cloudSyncLabel = prefs.getString(KEY_CLOUD_SYNC_LABEL, "").orEmpty(),
+        cloudSyncIsTree = prefs.getBoolean(KEY_CLOUD_SYNC_IS_TREE, false),
+        cloudSyncProvider = prefs.getString(KEY_CLOUD_SYNC_PROVIDER, "").orEmpty(),
+        hasCloudSyncPassphrase = !prefs.getString(KEY_CLOUD_PASSPHRASE_ENC, null).isNullOrBlank(),
         webDavUrl = prefs.getString(KEY_WEBDAV_URL, "").orEmpty(),
         webDavUsername = prefs.getString(KEY_WEBDAV_USER, "").orEmpty(),
         hasWebDavPassword = !prefs.getString(KEY_WEBDAV_PASS_ENC, null).isNullOrBlank(),
@@ -130,14 +141,71 @@ class PreferencesRepository(
         refresh()
     }
 
+    fun saveCloudSyncConfig(
+        uri: String,
+        label: String,
+        isTree: Boolean,
+        providerHint: String,
+        syncPassphrase: String?,
+    ): Result<Unit> = runCatching {
+        val validPhrase = syncPassphrase?.takeIf { it.isNotEmpty() }
+        if (validPhrase != null) {
+            require(validPhrase.length >= CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+                "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters"
+            }
+        }
+        val encPhrase = validPhrase?.let { secretCipher.encryptString(it) }
+        prefs.edit {
+            putString(KEY_CLOUD_SYNC_URI, uri.trim())
+            putString(KEY_CLOUD_SYNC_LABEL, label.trim())
+            putBoolean(KEY_CLOUD_SYNC_IS_TREE, isTree)
+            putString(KEY_CLOUD_SYNC_PROVIDER, providerHint.trim())
+            if (encPhrase != null) putString(KEY_CLOUD_PASSPHRASE_ENC, encPhrase)
+        }
+        refresh()
+    }
+
+    fun saveCloudSyncPassphrase(syncPassphrase: String): Result<Unit> = runCatching {
+        require(syncPassphrase.length >= CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+            "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters"
+        }
+        val encPhrase = secretCipher.encryptString(syncPassphrase)
+        prefs.edit { putString(KEY_CLOUD_PASSPHRASE_ENC, encPhrase) }
+        refresh()
+    }
+
+    fun clearCloudSyncConfig() {
+        prefs.edit {
+            remove(KEY_CLOUD_SYNC_URI)
+            remove(KEY_CLOUD_SYNC_LABEL)
+            remove(KEY_CLOUD_SYNC_IS_TREE)
+            remove(KEY_CLOUD_SYNC_PROVIDER)
+            remove(KEY_CLOUD_PASSPHRASE_ENC)
+        }
+        refresh()
+    }
+
+    fun loadCloudSyncPassphrase(): String? {
+        val enc = prefs.getString(KEY_CLOUD_PASSPHRASE_ENC, null)?.takeIf { it.isNotBlank() }
+            ?: prefs.getString(KEY_SYNC_PASSPHRASE_ENC, null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        return runCatching { secretCipher.decryptString(enc) }.getOrNull()
+    }
+
     fun saveWebDavConfig(
         url: String,
         username: String,
         password: String?,
         syncPassphrase: String?,
     ): Result<Unit> = runCatching {
+        val validPhrase = syncPassphrase?.takeIf { it.isNotEmpty() }
+        if (validPhrase != null) {
+            require(validPhrase.length >= CardBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+                "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters"
+            }
+        }
         val encPass = password?.takeIf { it.isNotEmpty() }?.let { secretCipher.encryptString(it) }
-        val encPhrase = syncPassphrase?.takeIf { it.isNotEmpty() }?.let { secretCipher.encryptString(it) }
+        val encPhrase = validPhrase?.let { secretCipher.encryptString(it) }
         prefs.edit {
             putString(KEY_WEBDAV_URL, url.trim())
             putString(KEY_WEBDAV_USER, username.trim())
@@ -209,6 +277,11 @@ class PreferencesRepository(
         private const val KEY_PIN_LOCK = "pin_lock_enabled"
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock_enabled"
         private const val KEY_REMINDERS = "reminders_enabled"
+        private const val KEY_CLOUD_SYNC_URI = "cloud_sync_uri"
+        private const val KEY_CLOUD_SYNC_LABEL = "cloud_sync_label"
+        private const val KEY_CLOUD_SYNC_IS_TREE = "cloud_sync_is_tree"
+        private const val KEY_CLOUD_SYNC_PROVIDER = "cloud_sync_provider"
+        private const val KEY_CLOUD_PASSPHRASE_ENC = "cloud_sync_passphrase_enc"
         private const val KEY_WEBDAV_URL = "webdav_url"
         private const val KEY_WEBDAV_USER = "webdav_username"
         private const val KEY_WEBDAV_PASS_ENC = "webdav_password_enc"

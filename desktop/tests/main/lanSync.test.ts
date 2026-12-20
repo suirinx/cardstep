@@ -1,10 +1,11 @@
 import { request as httpRequest } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import { encryptSyncJson, isServiceError } from '../../src/main/services/crypto/envelopeCrypto'
-import type { SyncDataPort } from '../../src/main/services/ports'
+import type { PreOverwriteBackupResult, SyncDataPort } from '../../src/main/services/ports'
 import {
   exchangeWithLanPeer,
   LAN_MAX_BODY_BYTES,
+  LAN_MODE_HEADER,
   LAN_PAIRING_HEADER,
   LAN_SYNC_PATH,
   LanSyncServer,
@@ -66,7 +67,7 @@ function makeEnvelope(deviceId: string, cards: CreditCardRow[]): CardStepSyncEnv
 class MemorySyncPort implements SyncDataPort {
   private readonly id: string
   state: CardStepSyncEnvelopeV1
-  applyCalls = 0
+  replaceCalls = 0
 
   constructor(deviceId: string, initial: CardStepSyncEnvelopeV1) {
     this.id = deviceId
@@ -81,13 +82,17 @@ class MemorySyncPort implements SyncDataPort {
     return structuredClone(this.state)
   }
 
-  applyEnvelope(envelope: CardStepSyncEnvelopeV1): void {
-    this.applyCalls += 1
+  replaceAllFromEnvelope(envelope: CardStepSyncEnvelopeV1): void {
+    this.replaceCalls += 1
     this.state = structuredClone(envelope)
+  }
+
+  applyEnvelope(envelope: CardStepSyncEnvelopeV1): void {
+    this.replaceAllFromEnvelope(envelope)
   }
 }
 
-describe('lanSync', () => {
+describe('lanSync (Direct Overwrite Modes)', () => {
   it('picks private LAN IPv4 addresses by priority and falls back to 127.0.0.1', () => {
     expect(
       pickLanIpv4({
@@ -105,7 +110,7 @@ describe('lanSync', () => {
     expect(pickLanIpv4({})).toBe('127.0.0.1')
   })
 
-  it('completes a valid one-shot exchange, merges both sides, emits status, and closes server', async () => {
+  it('completes send_overwrite one-shot exchange without mutating Desktop DB and closes server', async () => {
     const desktopCard = makeCard('11111111-1111-4111-8111-111111111111', 'Desktop Card', '2026-01-10T00:00:00.000Z')
     const androidCard = makeCard('22222222-2222-4222-8222-222222222222', 'Android Card', '2026-01-11T00:00:00.000Z')
 
@@ -119,11 +124,14 @@ describe('lanSync', () => {
     })
     activeServers.push(server)
 
-    const session = await server.start()
+    const session = await server.start('send_overwrite')
     expect(session.host).toBe('127.0.0.1')
     expect(session.port).toBeGreaterThan(0)
+    expect(session.mode).toBe('send_overwrite')
     expect(session.code).toMatch(/^\d{6}$/)
-    expect(session.qrText).toBe(`cardstep://pair?host=127.0.0.1&port=${session.port}&code=${session.code}`)
+    expect(session.qrText).toBe(
+      `cardstep://pair?host=127.0.0.1&port=${session.port}&code=${session.code}&mode=send_overwrite`
+    )
     expect(session.qrModules.length).toBeGreaterThanOrEqual(21)
     expect(session.qrModules.length).toBe(session.qrModules[0].length)
 
@@ -133,23 +141,39 @@ describe('lanSync', () => {
     const wrongMethod = await fetch(`http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`, { method: 'GET' })
     expect(wrongMethod.status).toBe(404)
 
-    // Real peer exchange
-    const peerMerged = await exchangeWithLanPeer(
+    // Mismatched X-CardStep-Mode (push_overwrite against Desktop send_overwrite) rejected with 409
+    try {
+      await exchangeWithLanPeer(
+        `http://127.0.0.1:${session.port}`,
+        session.code,
+        makeEnvelope('android-dev', [androidCard]),
+        { mode: 'push_overwrite' }
+      )
+      expect.unreachable('Expected mode mismatch rejection')
+    } catch (err) {
+      expect(isServiceError(err)).toBe(true)
+      if (isServiceError(err)) expect(err.code).toBe('OVERWRITE_CONFIRMATION_REQUIRED')
+    }
+
+    // Valid pull_overwrite from Phone receives Desktop's authoritative snapshot; Desktop is NOT mutated
+    const receivedByPhone = await exchangeWithLanPeer(
       `http://127.0.0.1:${session.port}`,
       session.code,
-      makeEnvelope('android-dev', [androidCard])
+      makeEnvelope('android-dev', [androidCard]),
+      { mode: 'pull_overwrite' }
     )
 
-    expect(peerMerged.cards.map((c) => c.id)).toEqual([desktopCard.id, androidCard.id])
-    expect(desktopPort.applyCalls).toBe(1)
-    expect(desktopPort.state.cards.map((c) => c.id)).toEqual([desktopCard.id, androidCard.id])
+    expect(receivedByPhone.cards.map((c) => c.id)).toEqual([desktopCard.id])
+    expect(desktopPort.replaceCalls).toBe(0)
+    expect(desktopPort.state.cards.map((c) => c.id)).toEqual([desktopCard.id])
 
     expect(statuses.map((s) => s.state)).toEqual(['waiting', 'completed'])
     const completed = statuses[1]
     if (completed.state === 'completed') {
-      expect(completed.report.cards).toBe(2)
-      expect(completed.report.pulled).toBe(true)
+      expect(completed.report.cards).toBe(1)
+      expect(completed.report.pulled).toBe(false)
       expect(completed.report.pushed).toBe(true)
+      expect(completed.report.direction).toBe('push_overwrite')
     }
 
     // One-shot: server closed immediately, so a second request cannot succeed
@@ -157,9 +181,68 @@ describe('lanSync', () => {
       exchangeWithLanPeer(
         `http://127.0.0.1:${session.port}`,
         session.code,
-        makeEnvelope('android-dev', [androidCard])
+        makeEnvelope('android-dev', [androidCard]),
+        { mode: 'pull_overwrite' }
       )
     ).rejects.toThrow()
+  })
+
+  it('completes receive_overwrite taking automatic pre-overwrite backup BEFORE replacing Desktop DB', async () => {
+    const desktopCard = makeCard('11111111-1111-4111-8111-111111111111', 'Old Desktop Card', '2026-01-10T00:00:00.000Z')
+    const androidCard = makeCard('22222222-2222-4222-8222-222222222222', 'New Phone Card', '2026-01-11T00:00:00.000Z')
+
+    const desktopPort = new MemorySyncPort('desktop-dev', makeEnvelope('desktop-dev', [desktopCard]))
+    const events: string[] = []
+    const trackedPort: SyncDataPort = {
+      deviceId: () => desktopPort.deviceId(),
+      exportEnvelope: () => desktopPort.exportEnvelope(),
+      replaceAllFromEnvelope: (env) => {
+        events.push('replace')
+        desktopPort.replaceAllFromEnvelope(env)
+      },
+      applyEnvelope: (env) => desktopPort.applyEnvelope(env)
+    }
+
+    const statuses: LanSessionStatus[] = []
+    const server = new LanSyncServer(trackedPort, {
+      bindHost: '127.0.0.1',
+      pickHost: () => '127.0.0.1',
+      onStatus: (s) => statuses.push(s),
+      createPreOverwriteBackup: (): PreOverwriteBackupResult => {
+        events.push('backup')
+        return { filePath: '/tmp/pre-overwrite-20260112-000000.sqlite', fileName: 'pre-overwrite-20260112-000000.sqlite' }
+      }
+    })
+    activeServers.push(server)
+
+    const session = await server.start('receive_overwrite')
+    expect(session.mode).toBe('receive_overwrite')
+    expect(session.qrText).toBe(
+      `cardstep://pair?host=127.0.0.1&port=${session.port}&code=${session.code}&mode=receive_overwrite`
+    )
+
+    // Phone pushes its snapshot to overwrite Desktop
+    const ackEnvelope = await exchangeWithLanPeer(
+      `http://127.0.0.1:${session.port}`,
+      session.code,
+      makeEnvelope('android-dev', [androidCard]),
+      { mode: 'push_overwrite' }
+    )
+
+    expect(events).toEqual(['backup', 'replace'])
+    expect(ackEnvelope.cards.map((c) => c.id)).toEqual([androidCard.id])
+    expect(desktopPort.replaceCalls).toBe(1)
+    // Direct overwrite: desktopCard completely replaced by androidCard!
+    expect(desktopPort.state.cards.map((c) => c.id)).toEqual([androidCard.id])
+
+    const completed = statuses[1]
+    expect(completed?.state).toBe('completed')
+    if (completed?.state === 'completed') {
+      expect(completed.report.pulled).toBe(true)
+      expect(completed.report.pushed).toBe(false)
+      expect(completed.report.direction).toBe('pull_overwrite')
+      expect(completed.report.backupFileName).toBe('pre-overwrite-20260112-000000.sqlite')
+    }
   })
 
   it('returns 401 on bad pairing code or bad GCM key, and closes the session after 5 failures', async () => {
@@ -173,7 +256,7 @@ describe('lanSync', () => {
     })
     activeServers.push(server)
 
-    const session = await server.start()
+    const session = await server.start('send_overwrite')
     const url = `http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`
     const wrongKeyBlob = await encryptSyncJson(makeEnvelope('android-dev', []), '000000')
 
@@ -181,7 +264,11 @@ describe('lanSync', () => {
     for (let i = 0; i < 4; i += 1) {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { [LAN_PAIRING_HEADER]: '111111', 'Content-Type': 'application/octet-stream' },
+        headers: {
+          [LAN_PAIRING_HEADER]: '111111',
+          [LAN_MODE_HEADER]: 'pull_overwrite',
+          'Content-Type': 'application/octet-stream'
+        },
         body: new Uint8Array(wrongKeyBlob)
       })
       expect(res.status).toBe(401)
@@ -191,7 +278,11 @@ describe('lanSync', () => {
     // 5th failure via right header + wrong GCM encryption key -> 401 and session closes
     const fifth = await fetch(url, {
       method: 'POST',
-      headers: { [LAN_PAIRING_HEADER]: '654321', 'Content-Type': 'application/octet-stream' },
+      headers: {
+        [LAN_PAIRING_HEADER]: '654321',
+        [LAN_MODE_HEADER]: 'pull_overwrite',
+        'Content-Type': 'application/octet-stream'
+      },
       body: new Uint8Array(wrongKeyBlob)
     })
     expect(fifth.status).toBe(401)
@@ -219,7 +310,7 @@ describe('lanSync', () => {
     })
     activeServers.push(server)
 
-    const session = await server.start()
+    const session = await server.start('send_overwrite')
     clock += 300_001
 
     try {
@@ -241,13 +332,14 @@ describe('lanSync', () => {
     })
     activeServers.push(server)
 
-    const session = await server.start()
+    const session = await server.start('send_overwrite')
     const badEnvelopeBlob = await encryptSyncJson({ schemaVersion: 999, appId: APP_ID }, session.code)
 
     const res = await fetch(`http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`, {
       method: 'POST',
       headers: {
         [LAN_PAIRING_HEADER]: session.code,
+        [LAN_MODE_HEADER]: 'pull_overwrite',
         'Content-Type': 'application/octet-stream'
       },
       body: new Uint8Array(badEnvelopeBlob)
@@ -258,14 +350,13 @@ describe('lanSync', () => {
   it('returns 413 when payload exceeds the 32 MiB limit (Content-Length and streamed body)', async () => {
     const port = new MemorySyncPort('desktop-dev', makeEnvelope('desktop-dev', []))
 
-    // 1. Default 32 MiB limit enforced via Content-Length without allocating 32 MiB in memory
     const serverDefault = new LanSyncServer(port, {
       bindHost: '127.0.0.1',
       pickHost: () => '127.0.0.1',
       generateCode: () => '777777'
     })
     activeServers.push(serverDefault)
-    const s1 = await serverDefault.start()
+    const s1 = await serverDefault.start('send_overwrite')
 
     const status1 = await new Promise<number>((resolve, reject) => {
       const req = httpRequest(
@@ -276,6 +367,7 @@ describe('lanSync', () => {
           method: 'POST',
           headers: {
             [LAN_PAIRING_HEADER]: s1.code,
+            [LAN_MODE_HEADER]: 'pull_overwrite',
             'Content-Type': 'application/octet-stream',
             'Content-Length': String(LAN_MAX_BODY_BYTES + 1)
           }
@@ -290,7 +382,6 @@ describe('lanSync', () => {
     })
     expect(status1).toBe(413)
 
-    // 2. Chunked body without Content-Length exceeding maxBodyBytes -> 413
     const serverSmall = new LanSyncServer(port, {
       bindHost: '127.0.0.1',
       pickHost: () => '127.0.0.1',
@@ -298,7 +389,7 @@ describe('lanSync', () => {
       maxBodyBytes: 1024
     })
     activeServers.push(serverSmall)
-    const s2 = await serverSmall.start()
+    const s2 = await serverSmall.start('send_overwrite')
 
     const status2 = await new Promise<number>((resolve, reject) => {
       const req = httpRequest(
@@ -309,6 +400,7 @@ describe('lanSync', () => {
           method: 'POST',
           headers: {
             [LAN_PAIRING_HEADER]: s2.code,
+            [LAN_MODE_HEADER]: 'pull_overwrite',
             'Content-Type': 'application/octet-stream',
             'Transfer-Encoding': 'chunked'
           }
@@ -322,5 +414,45 @@ describe('lanSync', () => {
       req.end(Buffer.alloc(2048, 0x41))
     })
     expect(status2).toBe(413)
+  })
+
+  it('emits failed(INTERNAL_ERROR) and closes server cleanly if overwrite fails internally (D-7)', async () => {
+    const desktopPort = new MemorySyncPort('desktop-dev', makeEnvelope('desktop-dev', []))
+    const failingPort: SyncDataPort = {
+      deviceId: () => desktopPort.deviceId(),
+      exportEnvelope: () => desktopPort.exportEnvelope(),
+      replaceAllFromEnvelope: () => {
+        throw new Error('Simulated disk write failure')
+      },
+      applyEnvelope: () => {
+        throw new Error('Simulated disk write failure')
+      }
+    }
+
+    const statuses: LanSessionStatus[] = []
+    const server = new LanSyncServer(failingPort, {
+      bindHost: '127.0.0.1',
+      pickHost: () => '127.0.0.1',
+      generateCode: () => '555666',
+      onStatus: (s) => statuses.push(s)
+    })
+    activeServers.push(server)
+
+    const session = await server.start('receive_overwrite')
+    const blob = await encryptSyncJson(makeEnvelope('android-dev', []), session.code)
+
+    const res = await fetch(`http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`, {
+      method: 'POST',
+      headers: {
+        [LAN_PAIRING_HEADER]: session.code,
+        [LAN_MODE_HEADER]: 'push_overwrite',
+        'Content-Type': 'application/octet-stream'
+      },
+      body: new Uint8Array(blob)
+    })
+
+    expect(res.status).toBe(500)
+    expect(server.getStatus()).toEqual({ state: 'failed', errorCode: 'INTERNAL_ERROR' })
+    expect(statuses.map((s) => s.state)).toEqual(['waiting', 'failed'])
   })
 })

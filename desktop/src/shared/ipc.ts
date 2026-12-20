@@ -4,16 +4,22 @@ import type {
   BootstrapInfo,
   CardStatement,
   CardTransaction,
+  CloudDriveProvider,
+  CloudFolderStatus,
   CreditCard,
   CurrencyCode,
   DashboardSnapshot,
+  DetectedCloudFolder,
   InstallmentPlan,
   LanSessionInfo,
   LanSessionStatus,
+  LanSyncMode,
   LockState,
   RepayMode,
   AnnualFeeMode,
   StorageState,
+  SyncOverwriteDirection,
+  SyncOverwritePreview,
   SyncReport,
   TxType,
   UpdateCheckResult,
@@ -38,6 +44,7 @@ export type ErrorCode =
   | 'AUTH_FAILED'
   | 'REMOTE_BUSY'
   | 'NOT_CONFIGURED'
+  | 'OVERWRITE_CONFIRMATION_REQUIRED'
   | 'SECURE_STORAGE_UNAVAILABLE'
   | 'CHECKSUM_MISMATCH'
   | 'NO_UPDATE'
@@ -122,6 +129,24 @@ export interface InstallmentInput {
   note: string
 }
 
+export interface CloudFolderConfigInput {
+  provider: CloudDriveProvider
+  rootPath: string
+  /** Undefined = keep the stored passphrase. */
+  passphrase?: string
+}
+
+export interface SyncOverwriteExecuteInput {
+  direction: SyncOverwriteDirection
+  previewToken: string
+  confirmedOverwrite: boolean
+}
+
+export interface StartLanSessionInput {
+  mode: LanSyncMode
+  confirmedOverwrite: boolean
+}
+
 export interface WebdavConfigInput {
   url: string
   username: string
@@ -137,6 +162,7 @@ export type AppEvent =
   | { type: 'settings-changed'; settings: AppSettings }
   | { type: 'storage-changed'; storage: StorageState }
   | { type: 'lan-status'; status: LanSessionStatus }
+  | { type: 'open-settings' }
   | { type: 'navigate'; view: 'overview' | 'cards' | 'ledger' | 'installments' | 'settings' }
 
 export interface CardStepApi {
@@ -178,13 +204,22 @@ export interface CardStepApi {
   /** Opens a native open dialog; verifies before swapping the live database. */
   restoreBackup(passphrase: string): Promise<Result<{ fileName: string }>>
 
+  detectCloudSyncFolders(): Promise<Result<DetectedCloudFolder[]>>
+  getCloudFolderStatus(): Promise<Result<CloudFolderStatus>>
+  pickCloudSyncFolder(): Promise<Result<{ rootPath: string }>>
+  saveCloudFolderConfig(input: CloudFolderConfigInput): Promise<Result<CloudFolderStatus>>
+  clearCloudFolderConfig(): Promise<Result<CloudFolderStatus>>
+  previewCloudFolderOverwrite(direction: SyncOverwriteDirection): Promise<Result<SyncOverwritePreview>>
+  executeCloudFolderOverwrite(input: SyncOverwriteExecuteInput): Promise<Result<SyncReport>>
+
   getWebdavStatus(): Promise<Result<WebdavStatus>>
   saveWebdavConfig(input: WebdavConfigInput): Promise<Result<WebdavStatus>>
   clearWebdavConfig(): Promise<Result<WebdavStatus>>
   testWebdav(): Promise<Result<{ reachable: boolean; remoteExists: boolean }>>
-  syncWebdavNow(): Promise<Result<SyncReport>>
+  previewWebdavOverwrite(direction: SyncOverwriteDirection): Promise<Result<SyncOverwritePreview>>
+  executeWebdavOverwrite(input: SyncOverwriteExecuteInput): Promise<Result<SyncReport>>
 
-  startLanSession(): Promise<Result<LanSessionInfo>>
+  startLanSession(input: StartLanSessionInput): Promise<Result<LanSessionInfo>>
   stopLanSession(): Promise<Result<{ stopped: boolean }>>
   getLanStatus(): Promise<Result<LanSessionStatus>>
 
@@ -233,11 +268,19 @@ export const IPC_CHANNELS = {
   lockNow: 'cardstep:lockNow',
   exportBackup: 'cardstep:exportBackup',
   restoreBackup: 'cardstep:restoreBackup',
+  detectCloudSyncFolders: 'cardstep:detectCloudSyncFolders',
+  getCloudFolderStatus: 'cardstep:getCloudFolderStatus',
+  pickCloudSyncFolder: 'cardstep:pickCloudSyncFolder',
+  saveCloudFolderConfig: 'cardstep:saveCloudFolderConfig',
+  clearCloudFolderConfig: 'cardstep:clearCloudFolderConfig',
+  previewCloudFolderOverwrite: 'sync:previewCloudFolderOverwrite',
+  executeCloudFolderOverwrite: 'sync:executeCloudFolderOverwrite',
   getWebdavStatus: 'cardstep:getWebdavStatus',
   saveWebdavConfig: 'cardstep:saveWebdavConfig',
   clearWebdavConfig: 'cardstep:clearWebdavConfig',
   testWebdav: 'cardstep:testWebdav',
-  syncWebdavNow: 'cardstep:syncWebdavNow',
+  previewWebdavOverwrite: 'sync:previewWebdavOverwrite',
+  executeWebdavOverwrite: 'sync:executeWebdavOverwrite',
   startLanSession: 'cardstep:startLanSession',
   stopLanSession: 'cardstep:stopLanSession',
   getLanStatus: 'cardstep:getLanStatus',

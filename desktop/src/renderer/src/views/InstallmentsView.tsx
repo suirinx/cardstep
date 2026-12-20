@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import {
   Ban,
   CheckCircle2,
@@ -17,7 +17,12 @@ import { useAppStore } from '../stores/useAppStore'
 import { Badge, type BadgeTone } from '../components/common/Badge'
 import { ConfirmDialog } from '../components/common/ConfirmDialog'
 import { Money } from '../components/common/Money'
-import { InstallmentFormModal } from '../components/forms/InstallmentFormModal'
+
+const InstallmentFormModal = lazy(() =>
+  import('../components/forms/InstallmentFormModal').then((m) => ({
+    default: m.InstallmentFormModal
+  }))
+)
 
 function statusTone(status: InstallmentView['status']): BadgeTone {
   if (status === 'completed') return 'success'
@@ -352,11 +357,15 @@ export function InstallmentsView() {
         </div>
       )}
 
-      <InstallmentFormModal
-        open={formOpen}
-        editingPlan={editingPlan}
-        onClose={() => setFormOpen(false)}
-      />
+      {formOpen && (
+        <Suspense fallback={null}>
+          <InstallmentFormModal
+            open={formOpen}
+            editingPlan={editingPlan}
+            onClose={() => setFormOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <ConfirmDialog
         open={Boolean(deletingPlan)}

@@ -11,13 +11,26 @@ import {
   redactSensitiveLogText,
   SecurityGuard
 } from '../../src/main/security/guard'
+import { PendingNavigationQueue } from '../../src/main/navigationQueue'
+import {
+  exportPassphraseSchema,
+  webdavConfigSchema,
+  cloudFolderConfigSchema
+} from '../../src/main/ipc/schemas'
 import {
   computeLockoutDurationMs,
   DeviceLockStore
 } from '../../src/main/security/lockStore'
 import { formatPrivacySafeNotification } from '../../src/main/services/reminders/reminderScheduler'
-import { exportBackup, restoreBackup } from '../../src/main/services/backup/backupService'
-import { UpdateService } from '../../src/main/services/updates/updateService'
+import {
+  createPreOverwriteBackup,
+  exportBackup,
+  restoreBackup
+} from '../../src/main/services/backup/backupService'
+import {
+  resolveExpectedReleaseAssetName,
+  UpdateService
+} from '../../src/main/services/updates/updateService'
 import { PRIVACY_CANARY } from '../../src/shared/types'
 
 const tempDirs: string[] = []
@@ -118,6 +131,8 @@ describe('SqliteEngine & CardStepRepository — canonical schema, overpayment & 
 
     repo.reverseTransaction(repayTx.id, 'entered wrong bank')
     expect(repo.getSnapshot('2026-03-15').statements[0].paidMinor).toBe(0)
+    // Snapshot totalTransactionCount includes reversed + reversal rows (matches countEnvelope) (D-7)
+    expect(repo.getSnapshot('2026-03-15').totalTransactionCount).toBe(2)
 
     // Envelope round-trip preserves everything cleanly
     const env = repo.exportEnvelope()
@@ -215,6 +230,186 @@ describe('SqliteEngine & CardStepRepository — canonical schema, overpayment & 
     const snap = recoveredRepo.getSnapshot('2026-03-15')
     expect(snap.cards.map((c) => c.name)).toEqual(['Recovered Card'])
     brokenEngine.close()
+  })
+
+  it('applies SQLite memory pragmas, trimIdleMemory, atomic FK-safe replaceAllFromEnvelope, and pre-overwrite backup retention (last 5)', () => {
+    const dir = makeTempDir('cardstep-overwrite-db-')
+    const dbPath = path.join(dir, 'cardstep.db')
+    const engine = new SqliteEngine(dbPath)
+    expect(engine.open().mode).toBe('ok')
+
+    // Verify safe SQLite memory pragmas
+    const db = engine.handle()
+    const cacheRow = db.prepare('PRAGMA cache_size').get() as { cache_size?: number } | undefined
+    const tempStoreRow = db.prepare('PRAGMA temp_store').get() as { temp_store?: number } | undefined
+    const walAutoRow = db.prepare('PRAGMA wal_autocheckpoint').get() as { wal_autocheckpoint?: number } | undefined
+    expect(cacheRow?.cache_size).toBe(-8000)
+    expect(tempStoreRow?.temp_store).toBe(2) // MEMORY
+    expect(walAutoRow?.wal_autocheckpoint).toBe(1000)
+    expect(() => engine.trimIdleMemory()).not.toThrow()
+
+    // Populate source DB with cards, statements, tx + reversal, installments, dismissals
+    const repoA = new CardStepRepository(engine, () => new Date('2026-04-01T10:00:00.000Z'))
+    const cardA = repoA.upsertCard({
+      name: 'Old Local Card',
+      issuer: 'Old Bank',
+      last4: '1111',
+      currency: 'CNY',
+      creditLimitMinor: 1_000_000,
+      billingDay: 5,
+      dueDay: 23,
+      repayMode: 'manual',
+      remindDays: [3, 1, 0],
+      reminderEnabled: true,
+      annualFeeMode: 'none',
+      annualFeeMinor: 0,
+      annualFeeTargetCount: 0,
+      annualFeeTargetMinor: 0,
+      annualFeeCycleStart: '',
+      annualFeeManualSwipes: 0,
+      annualFeeWaived: false,
+      accentColor: '#D6B872',
+      memo: 'old'
+    })
+    const stmtA = repoA.upsertStatement({
+      cardId: cardA.id,
+      cycleMonth: '2026-04',
+      statementDate: '2026-04-05',
+      dueDate: '2026-04-23',
+      statementTotalMinor: 50_000,
+      minPaymentMinor: 5_000,
+      note: 'old stmt'
+    })
+    const txA = repoA.recordTransaction({
+      cardId: cardA.id,
+      txType: 'repayment',
+      txDate: '2026-04-10',
+      amountMinor: 20_000,
+      category: 'general',
+      merchant: 'Bank',
+      note: 'old pay',
+      statementId: stmtA.id
+    })
+    repoA.reverseTransaction(txA.id, 'old reversal')
+    repoA.upsertInstallment({
+      cardId: cardA.id,
+      title: 'Old Plan',
+      totalPrincipalMinor: 120_000,
+      totalTerms: 12,
+      paidTerms: 1,
+      monthlyFeeMinor: 0,
+      startMonth: '2026-04',
+      note: ''
+    })
+    repoA.dismissReminder('due:old:2026-04-23:1')
+
+    // Build a second completely populated envelope in an isolated DB
+    const srcEngine = new SqliteEngine(path.join(dir, 'remote-src.db'))
+    expect(srcEngine.open().mode).toBe('ok')
+    const repoB = new CardStepRepository(srcEngine, () => new Date('2026-04-02T10:00:00.000Z'))
+    const cardB = repoB.upsertCard({
+      name: 'Authoritative Remote Card',
+      issuer: 'Remote Bank',
+      last4: '9999',
+      currency: 'USD',
+      creditLimitMinor: 9_000_000,
+      billingDay: 10,
+      dueDay: 28,
+      repayMode: 'auto_debit',
+      remindDays: [5, 1],
+      reminderEnabled: true,
+      annualFeeMode: 'none',
+      annualFeeMinor: 0,
+      annualFeeTargetCount: 0,
+      annualFeeTargetMinor: 0,
+      annualFeeCycleStart: '',
+      annualFeeManualSwipes: 0,
+      annualFeeWaived: false,
+      accentColor: '#7FA7C9',
+      memo: 'remote'
+    })
+    const stmtB = repoB.upsertStatement({
+      cardId: cardB.id,
+      cycleMonth: '2026-04',
+      statementDate: '2026-04-10',
+      dueDate: '2026-04-28',
+      statementTotalMinor: 80_000,
+      minPaymentMinor: 8_000,
+      note: 'remote stmt'
+    })
+    const txB = repoB.recordTransaction({
+      cardId: cardB.id,
+      txType: 'repayment',
+      txDate: '2026-04-12',
+      amountMinor: 30_000,
+      category: 'general',
+      merchant: 'Remote Bank',
+      note: '',
+      statementId: stmtB.id
+    })
+    repoB.reverseTransaction(txB.id, 'remote reversal')
+    repoB.upsertInstallment({
+      cardId: cardB.id,
+      title: 'Remote Plan',
+      totalPrincipalMinor: 60_000,
+      totalTerms: 6,
+      paidTerms: 2,
+      monthlyFeeMinor: 100,
+      startMonth: '2026-04',
+      note: ''
+    })
+    repoB.dismissReminder('due:remote:2026-04-28:1')
+    const remoteEnv = repoB.exportEnvelope()
+    srcEngine.close()
+
+    // Broken FK envelope MUST roll back leaving repoA untouched!
+    const brokenEnv = structuredClone(remoteEnv)
+    brokenEnv.transactions.push({
+      ...brokenEnv.transactions[0],
+      id: 'orphan-tx-id',
+      card_id: 'non-existent-card-id',
+      reverses_tx_id: null,
+      statement_id: null
+    })
+    expect(() => repoA.replaceAllFromEnvelope(brokenEnv)).toThrow()
+    expect(repoA.exportEnvelope().cards.map((c) => c.name)).toEqual(['Old Local Card'])
+
+    // Create 7 pre-overwrite backups -> only newest 5 retained, and each is a valid SQLite DB
+    const backupsDir = path.join(dir, 'backups')
+    for (let i = 0; i < 7; i += 1) {
+      const res = createPreOverwriteBackup(engine, {
+        backupsDir,
+        now: () => new Date(2026, 3, 2, 10, 0, i)
+      })
+      expect(res.fileName).toMatch(/^pre-overwrite-20260402-10000\d\.sqlite$/)
+    }
+    const retained = fs.readdirSync(backupsDir).sort()
+    expect(retained).toHaveLength(5)
+    expect(retained).toEqual([
+      'pre-overwrite-20260402-100002.sqlite',
+      'pre-overwrite-20260402-100003.sqlite',
+      'pre-overwrite-20260402-100004.sqlite',
+      'pre-overwrite-20260402-100005.sqlite',
+      'pre-overwrite-20260402-100006.sqlite'
+    ])
+    const checkBak = new DatabaseSync(path.join(backupsDir, retained[4]), { readOnly: true })
+    const bakIc = checkBak.prepare('PRAGMA integrity_check').get() as { integrity_check?: string }
+    const bakCard = checkBak.prepare('SELECT name FROM credit_cards').get() as { name?: string }
+    checkBak.close()
+    expect(bakIc.integrity_check).toBe('ok')
+    expect(bakCard.name).toBe('Old Local Card')
+
+    // Valid replaceAllFromEnvelope atomically replaces all 5 domain tables (no merge!)
+    repoA.replaceAllFromEnvelope(remoteEnv)
+    const after = repoA.exportEnvelope()
+    expect(after.cards.map((c) => c.name)).toEqual(['Authoritative Remote Card'])
+    expect(after.statements).toHaveLength(1)
+    expect(after.transactions).toHaveLength(2)
+    expect(after.installments.map((i) => i.title)).toEqual(['Remote Plan'])
+    expect(after.dismissals.map((d) => d.dedupe_key)).toEqual(['due:remote:2026-04-28:1'])
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+
+    engine.close()
   })
 })
 
@@ -385,5 +580,144 @@ describe('DeviceLockStore, SecurityGuard, Privacy Notifications & UpdateService'
     expect(dl.verified).toBe(true)
     expect(dl.sha256).toBe(goodHash)
     expect(fs.existsSync(path.join(dir, 'CardStep-Setup-1.1.0.exe'))).toBe(true)
+  })
+
+  it('matches macOS arm64/x64 .dmg assets on darwin while preserving Windows Setup/Portable matching', async () => {
+    expect(resolveExpectedReleaseAssetName('1.2.0', 'installer', 'darwin', 'arm64')).toBe(
+      'CardStep-1.2.0-mac-arm64.dmg'
+    )
+    expect(resolveExpectedReleaseAssetName('1.2.0', 'installer', 'darwin', 'x64')).toBe(
+      'CardStep-1.2.0-mac-x64.dmg'
+    )
+    expect(resolveExpectedReleaseAssetName('1.2.0', 'installer', 'win32', 'x64')).toBe(
+      'CardStep-Setup-1.2.0.exe'
+    )
+    expect(resolveExpectedReleaseAssetName('1.2.0', 'portable', 'win32', 'x64')).toBe(
+      'CardStep-1.2.0-portable.exe'
+    )
+
+    const dir = makeTempDir('cardstep-upd-mac-')
+    const dmgBin = Buffer.from('DMG-cardstep-mac-arm64-1.1.0')
+    const dmgHash = crypto.createHash('sha256').update(dmgBin).digest('hex')
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/releases/latest')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.1.0',
+            html_url: 'https://github.com/suirinx/cardstep/releases/tag/v1.1.0',
+            assets: [
+              {
+                name: 'CardStep-Setup-1.1.0.exe',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.1.0/CardStep-Setup-1.1.0.exe',
+                size: 100
+              },
+              {
+                name: 'CardStep-1.1.0-mac-arm64.dmg',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.1.0/CardStep-1.1.0-mac-arm64.dmg',
+                size: dmgBin.length
+              },
+              {
+                name: 'CardStep-1.1.0-mac-x64.dmg',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.1.0/CardStep-1.1.0-mac-x64.dmg',
+                size: 200
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.1.0/SHA256SUMS.txt',
+                size: 100
+              }
+            ]
+          }),
+          { status: 200 }
+        )
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return new Response(`${dmgHash}  CardStep-1.1.0-mac-arm64.dmg\n`, { status: 200 })
+      }
+      return new Response(dmgBin, { status: 200 })
+    }) as typeof fetch
+
+    const armSvc = new UpdateService({
+      fetchFn: mockFetch,
+      updatesDir: dir,
+      currentVersion: '1.0.0',
+      installKind: 'installer',
+      platform: 'darwin',
+      arch: 'arm64',
+      openPath: async () => undefined,
+      showItemInFolder: () => undefined,
+      openExternal: async () => undefined
+    })
+    const armCheck = await armSvc.checkForUpdates()
+    expect(armCheck.assetName).toBe('CardStep-1.1.0-mac-arm64.dmg')
+    const armDl = await armSvc.downloadUpdate()
+    expect(armDl.fileName).toBe('CardStep-1.1.0-mac-arm64.dmg')
+    expect(armDl.verified).toBe(true)
+
+    const x64Svc = new UpdateService({
+      fetchFn: mockFetch,
+      updatesDir: dir,
+      currentVersion: '1.0.0',
+      installKind: 'installer',
+      platform: 'darwin',
+      arch: 'x64',
+      openPath: async () => undefined,
+      showItemInFolder: () => undefined,
+      openExternal: async () => undefined
+    })
+    const x64Check = await x64Svc.checkForUpdates()
+    expect(x64Check.assetName).toBe('CardStep-1.1.0-mac-x64.dmg')
+  })
+
+  it('queues pending navigation on macOS window reopen until renderer bootstrap completes (D-6) and enforces >=6 passphrase schemas (D-2)', () => {
+    const queue = new PendingNavigationQueue()
+    const emitted: Array<{ type: string; view?: string }> = []
+    const emit = (ev: { type: string; view?: string }) => emitted.push(ev)
+
+    // Window closed / not yet bootstrapped -> queued instead of dropped
+    expect(queue.enqueueOrDispatch({ type: 'open-settings' }, emit)).toBe(false)
+    expect(emitted).toEqual([])
+    expect(queue.peekPending()).toEqual({ type: 'open-settings' })
+
+    // Renderer calls getBootstrap -> flushes queued navigation once
+    expect(queue.markRendererReady(emit)).toEqual({ type: 'open-settings' })
+    expect(emitted).toEqual([{ type: 'open-settings' }])
+    expect(queue.peekPending()).toBeNull()
+
+    // While renderer is ready -> dispatches immediately
+    expect(queue.enqueueOrDispatch({ type: 'navigate', view: 'overview' }, emit)).toBe(true)
+    expect(emitted).toEqual([
+      { type: 'open-settings' },
+      { type: 'navigate', view: 'overview' }
+    ])
+
+    // Window closed on macOS -> resets ready flag so next Cmd+, queues again
+    queue.markWindowReset()
+    expect(queue.enqueueOrDispatch({ type: 'open-settings' }, emit)).toBe(false)
+    expect(queue.peekPending()).toEqual({ type: 'open-settings' })
+
+    // Unified >= 6 passphrase Zod schemas (D-2)
+    expect(exportPassphraseSchema.safeParse({ passphrase: '12345' }).success).toBe(false)
+    expect(exportPassphraseSchema.safeParse({ passphrase: '123456' }).success).toBe(true)
+    expect(
+      webdavConfigSchema.safeParse({
+        url: 'https://dav.example.com',
+        username: 'u',
+        passphrase: '12345'
+      }).success
+    ).toBe(false)
+    expect(
+      cloudFolderConfigSchema.safeParse({
+        provider: 'custom',
+        rootPath: '/tmp/sync',
+        passphrase: '12345'
+      }).success
+    ).toBe(false)
   })
 })

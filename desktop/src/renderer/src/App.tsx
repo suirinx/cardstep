@@ -1,17 +1,28 @@
-import { useEffect, useRef } from 'react'
+import { lazy, Suspense, useEffect, useRef } from 'react'
 import { t } from '@shared/i18n'
 import { getApi } from './lib/api'
 import { resolveTheme } from './lib/formatters'
+import { maskCount } from './lib/privacy'
 import { useAppStore } from './stores/useAppStore'
 import { ToastStack } from './components/common/ToastStack'
 import { LockScreen } from './components/layout/LockScreen'
 import { ReadOnlyBanner } from './components/layout/ReadOnlyBanner'
 import { Sidebar } from './components/layout/Sidebar'
-import { CardsView } from './views/CardsView'
-import { InstallmentsView } from './views/InstallmentsView'
-import { LedgerView } from './views/LedgerView'
 import { OverviewView } from './views/OverviewView'
-import { SettingsView } from './views/SettingsView'
+
+// Lazy-split non-initial routes so cold first paint loads only OverviewView + shell
+const CardsView = lazy(() =>
+  import('./views/CardsView').then((m) => ({ default: m.CardsView }))
+)
+const LedgerView = lazy(() =>
+  import('./views/LedgerView').then((m) => ({ default: m.LedgerView }))
+)
+const InstallmentsView = lazy(() =>
+  import('./views/InstallmentsView').then((m) => ({ default: m.InstallmentsView }))
+)
+const SettingsView = lazy(() =>
+  import('./views/SettingsView').then((m) => ({ default: m.SettingsView }))
+)
 
 const ACTIVITY_THROTTLE_MS = 10_000
 
@@ -74,15 +85,18 @@ export function App() {
           setLanStatus(event.status)
           if (event.status.state === 'completed') {
             void refreshSnapshot()
-            const loc = useAppStore.getState().settings.locale
+            const st = useAppStore.getState().settings
             pushToast(
               'success',
-              t(loc, 'settings.lanCompleted', {
-                cards: event.status.report.cards,
-                txs: event.status.report.transactions
+              t(st.locale, 'settings.lanCompleted', {
+                cards: maskCount(event.status.report.cards, st.privacyMode),
+                txs: maskCount(event.status.report.transactions, st.privacyMode)
               })
             )
           }
+          break
+        case 'open-settings':
+          setActiveView('settings')
           break
         case 'navigate':
           setActiveView(event.view)
@@ -130,6 +144,15 @@ export function App() {
     return <LockScreen />
   }
 
+  const routeFallback = (
+    <div
+      className="flex h-full min-h-[240px] w-full items-center justify-center text-xs"
+      style={{ color: 'var(--text-muted)' }}
+    >
+      {t(settings.locale, 'common.loading')}
+    </div>
+  )
+
   return (
     <div
       className="flex h-screen w-screen overflow-hidden"
@@ -140,10 +163,14 @@ export function App() {
         <ReadOnlyBanner />
         <main className="min-h-0 flex-1 overflow-y-auto">
           {activeView === 'overview' && <OverviewView />}
-          {activeView === 'cards' && <CardsView />}
-          {activeView === 'ledger' && <LedgerView />}
-          {activeView === 'installments' && <InstallmentsView />}
-          {activeView === 'settings' && <SettingsView />}
+          {activeView !== 'overview' && (
+            <Suspense fallback={routeFallback}>
+              {activeView === 'cards' && <CardsView />}
+              {activeView === 'ledger' && <LedgerView />}
+              {activeView === 'installments' && <InstallmentsView />}
+              {activeView === 'settings' && <SettingsView />}
+            </Suspense>
+          )}
         </main>
       </div>
       <ToastStack />

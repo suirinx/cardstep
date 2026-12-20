@@ -1,22 +1,25 @@
-// Ephemeral LAN Wi-Fi Direct sync server & peer exchange client (docs/CARDSTEP_V1_CONTRACT.md §5).
+// Ephemeral LAN Wi-Fi Direct overwrite sync server & peer exchange client (docs/CARDSTEP_V1_CONTRACT.md §5).
 import { randomInt, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import { generateQrMatrix } from '../../../shared/engine/qrMatrix'
-import { mergeEnvelopes, validateEnvelope } from '../../../shared/engine/syncMergeEngine'
+import { validateEnvelope } from '../../../shared/engine/syncMergeEngine'
 import type {
   CardStepSyncEnvelopeV1,
   LanSessionInfo,
   LanSessionStatus,
+  LanSyncMode,
+  SyncOverwriteDirection,
   SyncReport
 } from '../../../shared/types'
 import { decryptSyncJson, encryptSyncJson, isServiceError, ServiceError } from '../crypto/envelopeCrypto'
-import type { SyncDataPort } from '../ports'
+import type { PreOverwriteBackupFn, SyncDataPort } from '../ports'
 import type { FetchFn } from './webdavSync'
 
 export const LAN_SYNC_PATH = '/api/sync/v1/exchange'
 export const LAN_PAIRING_HEADER = 'X-CardStep-Pairing'
+export const LAN_MODE_HEADER = 'X-CardStep-Mode'
 export const LAN_MAX_BODY_BYTES = 32 * 1024 * 1024
 export const LAN_DEFAULT_TTL_MS = 5 * 60 * 1000
 export const LAN_MAX_FAILED_ATTEMPTS = 5
@@ -38,6 +41,8 @@ export interface LanSyncServerOptions {
   now?: () => number
   /** Optional status listener registered immediately. */
   onStatus?: (status: LanSessionStatus) => void
+  /** Pre-overwrite automatic recovery backup callback invoked BEFORE `receive_overwrite` mutates local DB. */
+  createPreOverwriteBackup?: PreOverwriteBackupFn
 }
 
 function ipv4Priority(address: string): number {
@@ -74,8 +79,13 @@ export function generatePairingCode(): string {
   return String(randomInt(100_000, 1_000_000))
 }
 
-export function buildPairingQrText(host: string, port: number, code: string): string {
-  return `cardstep://pair?host=${host}&port=${port}&code=${code}`
+export function buildPairingQrText(
+  host: string,
+  port: number,
+  code: string,
+  mode: LanSyncMode = 'send_overwrite'
+): string {
+  return `cardstep://pair?host=${host}&port=${port}&code=${code}&mode=${mode}`
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -144,6 +154,28 @@ function sendPlain(res: ServerResponse, statusCode: number, body: string): void 
   res.end(body)
 }
 
+function isPeerModeCompatible(
+  sessionMode: LanSyncMode,
+  peerModeHeader: string | undefined
+): { ok: true } | { ok: false; status: number; reason: string } {
+  if (peerModeHeader === undefined || peerModeHeader.trim() === '') {
+    return { ok: true }
+  }
+  const normalized = peerModeHeader.trim()
+  if (normalized !== 'push_overwrite' && normalized !== 'pull_overwrite') {
+    return { ok: false, status: 400, reason: 'Invalid X-CardStep-Mode header' }
+  }
+  // Client sending pull_overwrite pulls Desktop data -> requires Desktop send_overwrite
+  // Client sending push_overwrite pushes Phone data -> requires Desktop receive_overwrite
+  if (sessionMode === 'send_overwrite' && normalized !== 'pull_overwrite') {
+    return { ok: false, status: 409, reason: 'Session is in send_overwrite mode (peer must pull_overwrite)' }
+  }
+  if (sessionMode === 'receive_overwrite' && normalized !== 'push_overwrite') {
+    return { ok: false, status: 409, reason: 'Session is in receive_overwrite mode (peer must push_overwrite)' }
+  }
+  return { ok: true }
+}
+
 export class LanSyncServer {
   private readonly port: SyncDataPort
   private readonly bindHost: string
@@ -153,6 +185,7 @@ export class LanSyncServer {
   private readonly pickHost: () => string
   private readonly generateCode: () => string
   private readonly now: () => number
+  private readonly createPreOverwriteBackup?: PreOverwriteBackupFn
   private readonly listeners = new Set<(status: LanSessionStatus) => void>()
 
   private server: Server | null = null
@@ -172,6 +205,7 @@ export class LanSyncServer {
     this.pickHost = options?.pickHost ?? (() => pickLanIpv4())
     this.generateCode = options?.generateCode ?? generatePairingCode
     this.now = options?.now ?? (() => Date.now())
+    this.createPreOverwriteBackup = options?.createPreOverwriteBackup
     if (options?.onStatus) {
       this.listeners.add(options.onStatus)
     }
@@ -218,7 +252,7 @@ export class LanSyncServer {
     })
   }
 
-  async start(): Promise<LanSessionInfo> {
+  async start(mode: LanSyncMode = 'send_overwrite'): Promise<LanSessionInfo> {
     if (this.server) {
       await this.closeServerOnly()
     }
@@ -242,7 +276,7 @@ export class LanSyncServer {
 
     const host = this.pickHost()
     const code = this.generateCode()
-    const qrText = buildPairingQrText(host, boundPort, code)
+    const qrText = buildPairingQrText(host, boundPort, code, mode)
     const qrModules = generateQrMatrix(qrText, 'M').modules
     const expiresAt = this.now() + this.ttlMs
 
@@ -250,6 +284,7 @@ export class LanSyncServer {
       host,
       port: boundPort,
       code,
+      mode,
       qrText,
       qrModules,
       expiresAt
@@ -326,6 +361,14 @@ export class LanSyncServer {
       return
     }
 
+    const rawModeHeader = req.headers[LAN_MODE_HEADER.toLowerCase()]
+    const modeHeaderStr = typeof rawModeHeader === 'string' ? rawModeHeader : undefined
+    const modeCheck = isPeerModeCompatible(session.mode, modeHeaderStr)
+    if (!modeCheck.ok) {
+      sendPlain(res, modeCheck.status, modeCheck.reason)
+      return
+    }
+
     const declaredLen = req.headers['content-length']
     if (typeof declaredLen === 'string') {
       const parsedLen = Number.parseInt(declaredLen, 10)
@@ -386,32 +429,58 @@ export class LanSyncServer {
         return
       }
 
-      const local = this.port.exportEnvelope()
-      const nowIso = new Date(this.now()).toISOString()
-      const merged = mergeEnvelopes(local, remote, { deviceId: this.port.deviceId(), exportedAt: nowIso })
-      this.port.applyEnvelope(merged)
-      const responseBlob = await encryptSyncJson(merged, session.code)
+      let responseEnvelope: CardStepSyncEnvelopeV1
+      let report: SyncReport
+
+      if (session.mode === 'send_overwrite') {
+        // Desktop sends its authoritative snapshot to overwrite Phone; Desktop DB is NOT mutated.
+        const local = this.port.exportEnvelope()
+        responseEnvelope = local
+        report = {
+          pulled: false,
+          pushed: true,
+          direction: 'push_overwrite',
+          cards: local.cards.length,
+          transactions: local.transactions.length,
+          statements: local.statements.length,
+          installments: local.installments.length,
+          backupFileName: null,
+          finishedAt: new Date(this.now()).toISOString()
+        }
+      } else {
+        // receive_overwrite: Phone overwrites Desktop after taking an automatic pre-overwrite backup.
+        const backup = this.createPreOverwriteBackup?.() ?? null
+        this.port.replaceAllFromEnvelope(remote)
+        responseEnvelope = remote
+        report = {
+          pulled: true,
+          pushed: false,
+          direction: 'pull_overwrite',
+          cards: remote.cards.length,
+          transactions: remote.transactions.length,
+          statements: remote.statements.length,
+          installments: remote.installments.length,
+          backupFileName: backup?.fileName ?? null,
+          finishedAt: new Date(this.now()).toISOString()
+        }
+      }
+
+      const responseBlob = await encryptSyncJson(responseEnvelope, session.code)
 
       this.consumed = true
-      const report: SyncReport = {
-        pulled: true,
-        pushed: true,
-        cards: merged.cards.length,
-        transactions: merged.transactions.length,
-        statements: merged.statements.length,
-        installments: merged.installments.length,
-        finishedAt: new Date(this.now()).toISOString()
-      }
       this.emitStatus({ state: 'completed', report })
       void this.closeServerOnly()
 
       res.writeHead(200, {
         'Content-Type': 'application/octet-stream',
         'Content-Length': String(responseBlob.length),
+        [LAN_MODE_HEADER]: session.mode === 'send_overwrite' ? 'pull_overwrite' : 'push_overwrite',
         Connection: 'close'
       })
       res.end(responseBlob)
     } catch {
+      this.emitStatus({ state: 'failed', errorCode: 'INTERNAL_ERROR' })
+      void this.closeServerOnly()
       sendPlain(res, 500, 'Internal Server Error')
     } finally {
       this.inFlight = false
@@ -420,16 +489,17 @@ export class LanSyncServer {
 }
 
 /**
- * LAN peer client (mirrors Android) used by integration tests.
+ * LAN peer client (mirrors Android) supporting explicit `X-CardStep-Mode: push_overwrite | pull_overwrite`.
  * Accepts either a base URL (`http://127.0.0.1:port`) or the full exchange URL.
  */
 export async function exchangeWithLanPeer(
   url: string,
   code: string,
   envelope: CardStepSyncEnvelopeV1,
-  opts?: { fetch?: FetchFn }
+  opts?: { fetch?: FetchFn; mode?: SyncOverwriteDirection }
 ): Promise<CardStepSyncEnvelopeV1> {
   const fetchFn = opts?.fetch ?? globalThis.fetch
+  const mode: SyncOverwriteDirection = opts?.mode ?? 'pull_overwrite'
   const parsed = new URL(url)
   if (parsed.pathname === '' || parsed.pathname === '/') {
     parsed.pathname = LAN_SYNC_PATH
@@ -442,7 +512,8 @@ export async function exchangeWithLanPeer(
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
-        [LAN_PAIRING_HEADER]: code
+        [LAN_PAIRING_HEADER]: code,
+        [LAN_MODE_HEADER]: mode
       },
       body: new Uint8Array(encrypted)
     })
@@ -455,6 +526,9 @@ export async function exchangeWithLanPeer(
   }
   if (res.status === 400) {
     throw new ServiceError('INVALID_FILE', 'LAN peer rejected sync envelope (HTTP 400)')
+  }
+  if (res.status === 409) {
+    throw new ServiceError('OVERWRITE_CONFIRMATION_REQUIRED', 'LAN sync mode mismatch (HTTP 409)')
   }
   if (res.status === 413) {
     throw new ServiceError('VALIDATION_ERROR', 'LAN sync payload exceeded 32 MiB limit (HTTP 413)')

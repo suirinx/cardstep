@@ -1,11 +1,13 @@
 // Encrypted .csbackup export & fail-closed restore service (docs/CARDSTEP_V1_CONTRACT.md §4).
 import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
 import { copyFile, open, rename, rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { REQUIRED_TABLES, SCHEMA_USER_VERSION } from '../../../shared/schema'
+import { MIN_PASSPHRASE_LENGTH } from '../../../shared/types'
 import { decryptFile, encryptFile, ServiceError } from '../crypto/envelopeCrypto'
-import type { BackupDbPort } from '../ports'
+import type { BackupDbPort, PreOverwriteBackupResult } from '../ports'
 
 const SQLITE_HEADER_MAGIC = 'SQLite format 3\0'
 
@@ -133,6 +135,75 @@ export async function verifyCandidateDatabase(candidatePath: string): Promise<{ 
   }
 }
 
+export interface PreOverwriteBackupOptions {
+  /** Override destination directory (defaults to `<dirname(livePath)>/backups`). */
+  backupsDir?: string
+  /** Clock override for deterministic filenames in tests. */
+  now?: () => Date
+  /** Maximum number of pre-overwrite backups to retain (defaults to 5). */
+  maxRetained?: number
+}
+
+const PRE_OVERWRITE_BACKUP_RE = /^pre-overwrite-\d{8}-\d{6}(?:-\d{3})?\.sqlite$/
+
+function formatPreOverwriteStamp(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const y = date.getFullYear()
+  const m = pad(date.getMonth() + 1)
+  const d = pad(date.getDate())
+  const hh = pad(date.getHours())
+  const mm = pad(date.getMinutes())
+  const ss = pad(date.getSeconds())
+  return `${y}${m}${d}-${hh}${mm}${ss}`
+}
+
+/**
+ * Takes an automatic standalone SQLite snapshot (`VACUUM INTO`) into
+ * `<userData>/backups/pre-overwrite-YYYYMMDD-HHmmss.sqlite` right BEFORE any
+ * `pull_overwrite` mutates the local database, retaining only the newest `maxRetained` (5) copies.
+ */
+export function createPreOverwriteBackup(
+  port: Pick<BackupDbPort, 'snapshotTo' | 'livePath'>,
+  opts?: PreOverwriteBackupOptions
+): PreOverwriteBackupResult {
+  const backupsDir = opts?.backupsDir ?? join(dirname(port.livePath()), 'backups')
+  const now = (opts?.now ?? (() => new Date()))()
+  const maxRetained = Math.max(1, Math.trunc(opts?.maxRetained ?? 5))
+
+  mkdirSync(backupsDir, { recursive: true })
+
+  const baseStamp = formatPreOverwriteStamp(now)
+  let fileName = `pre-overwrite-${baseStamp}.sqlite`
+  let destPath = join(backupsDir, fileName)
+  let seq = 1
+  while (existsSync(destPath)) {
+    fileName = `pre-overwrite-${baseStamp}-${String(seq).padStart(3, '0')}.sqlite`
+    destPath = join(backupsDir, fileName)
+    seq += 1
+  }
+
+  port.snapshotTo(destPath)
+
+  // Retain only the newest `maxRetained` pre-overwrite backups.
+  try {
+    const existing = readdirSync(backupsDir)
+      .filter((name) => PRE_OVERWRITE_BACKUP_RE.test(name))
+      .sort()
+      .reverse()
+    for (const stale of existing.slice(maxRetained)) {
+      try {
+        unlinkSync(join(backupsDir, stale))
+      } catch {
+        // Best-effort pruning
+      }
+    }
+  } catch {
+    // Never fail the backup itself on pruning error
+  }
+
+  return { filePath: destPath, fileName }
+}
+
 /**
  * Exports the live database as a `.csbackup` file:
  * `VACUUM INTO` isolated temp → stream-encrypt (64 KiB chunks) → atomic rename to `destPath`.
@@ -142,8 +213,11 @@ export async function exportBackup(
   passphrase: string,
   destPath: string
 ): Promise<ExportBackupResult> {
-  if (typeof passphrase !== 'string' || passphrase.length === 0) {
-    throw new ServiceError('VALIDATION_ERROR', 'Backup passphrase must not be empty')
+  if (typeof passphrase !== 'string' || passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new ServiceError(
+      'VALIDATION_ERROR',
+      `Backup passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`
+    )
   }
   const snapshotPath = join(dirname(destPath), `.cardstep-snapshot-${randomUUID()}.sqlite`)
   try {

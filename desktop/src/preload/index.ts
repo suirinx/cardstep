@@ -41,13 +41,26 @@ const api: CardStepApi = {
   exportBackup: (passphrase) => ipcRenderer.invoke(IPC_CHANNELS.exportBackup, { passphrase }),
   restoreBackup: (passphrase) => ipcRenderer.invoke(IPC_CHANNELS.restoreBackup, { passphrase }),
 
+  detectCloudSyncFolders: () => ipcRenderer.invoke(IPC_CHANNELS.detectCloudSyncFolders),
+  getCloudFolderStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getCloudFolderStatus),
+  pickCloudSyncFolder: () => ipcRenderer.invoke(IPC_CHANNELS.pickCloudSyncFolder),
+  saveCloudFolderConfig: (input) => ipcRenderer.invoke(IPC_CHANNELS.saveCloudFolderConfig, input),
+  clearCloudFolderConfig: () => ipcRenderer.invoke(IPC_CHANNELS.clearCloudFolderConfig),
+  previewCloudFolderOverwrite: (direction) =>
+    ipcRenderer.invoke(IPC_CHANNELS.previewCloudFolderOverwrite, { direction }),
+  executeCloudFolderOverwrite: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.executeCloudFolderOverwrite, input),
+
   getWebdavStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getWebdavStatus),
   saveWebdavConfig: (input) => ipcRenderer.invoke(IPC_CHANNELS.saveWebdavConfig, input),
   clearWebdavConfig: () => ipcRenderer.invoke(IPC_CHANNELS.clearWebdavConfig),
   testWebdav: () => ipcRenderer.invoke(IPC_CHANNELS.testWebdav),
-  syncWebdavNow: () => ipcRenderer.invoke(IPC_CHANNELS.syncWebdavNow),
+  previewWebdavOverwrite: (direction) =>
+    ipcRenderer.invoke(IPC_CHANNELS.previewWebdavOverwrite, { direction }),
+  executeWebdavOverwrite: (input) =>
+    ipcRenderer.invoke(IPC_CHANNELS.executeWebdavOverwrite, input),
 
-  startLanSession: () => ipcRenderer.invoke(IPC_CHANNELS.startLanSession),
+  startLanSession: (input) => ipcRenderer.invoke(IPC_CHANNELS.startLanSession, input),
   stopLanSession: () => ipcRenderer.invoke(IPC_CHANNELS.stopLanSession),
   getLanStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getLanStatus),
 

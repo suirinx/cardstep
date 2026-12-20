@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-// Desktop icon verification: SVG master, Windows 9-size ICO and 512px PNG.
-// Android launcher resources are verified by the Android build and lint.
+// Cross-platform icon verification:
+//   - SVG master (docs/assets/cardstep-master.svg)
+//   - Windows 9-size ICO (desktop/resources/icon.ico) & 512px RGBA PNG (desktop/resources/icon.png)
+//   - macOS 11-chunk ICNS (desktop/resources/icon.icns: 16..1024px PNG chunks)
+//   - Android adaptive launcher mipmaps & vector drawables (android/app/src/main/res/)
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,6 +13,19 @@ const REPO_ROOT = path.resolve(__dirname, '..')
 
 const SVG_REL = 'docs/assets/cardstep-master.svg'
 const EXPECTED_ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+const EXPECTED_ICNS_CHUNKS = Object.freeze({
+  icp4: 16,
+  icp5: 32,
+  ic11: 32,
+  icp6: 64,
+  ic12: 64,
+  ic07: 128,
+  ic13: 256,
+  ic08: 256,
+  ic14: 512,
+  ic09: 512,
+  ic10: 1024
+})
 const REQUIRED_COLORS = ['#0E1214', '#161C20', '#D6B872', '#B89242', '#F3EBD8']
 const REQUIRED_GROUP_IDS = ['cs-bg', 'cs-cards', 'cs-step']
 
@@ -115,8 +131,124 @@ function checkWindowsIcoAndPng() {
   }
 }
 
+function checkMacOsIcns() {
+  const icnsPath = path.join(REPO_ROOT, 'desktop', 'resources', 'icon.icns')
+  if (!fs.existsSync(icnsPath)) {
+    errors.push('Missing desktop/resources/icon.icns')
+    return
+  }
+
+  const buf = fs.readFileSync(icnsPath)
+  if (buf.length < 16) {
+    errors.push('desktop/resources/icon.icns is too small')
+    return
+  }
+
+  const magic = buf.subarray(0, 4).toString('ascii')
+  const declaredSize = buf.readUInt32BE(4)
+  assert(magic === 'icns', `icon.icns invalid magic '${magic}' (expected 'icns')`)
+  assert(declaredSize === buf.length, `icon.icns declared size ${declaredSize} != actual file size ${buf.length}`)
+
+  const foundChunks = new Map()
+  let offset = 8
+  while (offset + 8 <= buf.length) {
+    const type = buf.subarray(offset, offset + 4).toString('ascii')
+    const chunkLen = buf.readUInt32BE(offset + 4)
+    if (chunkLen < 8 || offset + chunkLen > buf.length) {
+      errors.push(`icon.icns chunk '${type}' at offset ${offset} has invalid length ${chunkLen}`)
+      break
+    }
+    const payload = buf.subarray(offset + 8, offset + chunkLen)
+    offset += chunkLen
+
+    if (foundChunks.has(type)) {
+      errors.push(`icon.icns duplicate chunk '${type}'`)
+      continue
+    }
+    foundChunks.set(type, payload)
+
+    const expectedSize = EXPECTED_ICNS_CHUNKS[type]
+    if (expectedSize !== undefined) {
+      const hdr = parsePngHeader(payload, `icon.icns[${type}/${expectedSize}px]`)
+      if (hdr) {
+        assert(
+          hdr.width === expectedSize && hdr.height === expectedSize,
+          `icon.icns[${type}] PNG IHDR expected ${expectedSize}x${expectedSize}, got ${hdr.width}x${hdr.height}`
+        )
+        assert(hdr.colorType === 6 && hdr.bitDepth === 8, `icon.icns[${type}] PNG must be 8-bit RGBA`)
+      }
+    }
+  }
+
+  assert(offset === buf.length, `icon.icns has ${buf.length - offset} unexpected trailing byte(s)`)
+
+  for (const [type, size] of Object.entries(EXPECTED_ICNS_CHUNKS)) {
+    assert(foundChunks.has(type), `icon.icns missing required chunk '${type}' (${size}x${size} PNG)`)
+  }
+}
+
+function checkAndroidMipmaps() {
+  const resRoot = path.join(REPO_ROOT, 'android', 'app', 'src', 'main', 'res')
+  if (!fs.existsSync(resRoot)) {
+    errors.push('Missing android/app/src/main/res directory')
+    return
+  }
+
+  const adaptiveMipmaps = [
+    'mipmap-anydpi-v26/ic_launcher.xml',
+    'mipmap-anydpi-v26/ic_launcher_round.xml'
+  ]
+  for (const rel of adaptiveMipmaps) {
+    const full = path.join(resRoot, ...rel.split('/'))
+    if (!fs.existsSync(full)) {
+      errors.push(`Missing Android adaptive mipmap: android/app/src/main/res/${rel}`)
+      continue
+    }
+    const xml = fs.readFileSync(full, 'utf8')
+    assert(/<adaptive-icon\b/i.test(xml), `${rel} must declare <adaptive-icon>`)
+    assert(xml.includes('@drawable/ic_launcher_background'), `${rel} must reference @drawable/ic_launcher_background`)
+    assert(xml.includes('@drawable/ic_launcher_foreground'), `${rel} must reference @drawable/ic_launcher_foreground`)
+    assert(xml.includes('@drawable/ic_launcher_monochrome'), `${rel} must reference @drawable/ic_launcher_monochrome`)
+  }
+
+  const launcherDrawables = [
+    { rel: 'drawable/ic_launcher_background.xml', colors: ['#0E1214', '#161C20'] },
+    { rel: 'drawable/ic_launcher_foreground.xml', colors: ['#B89242', '#D6B872', '#F3EBD8'] },
+    { rel: 'drawable/ic_launcher_monochrome.xml', colors: ['#FFFFFF'] }
+  ]
+  for (const { rel, colors } of launcherDrawables) {
+    const full = path.join(resRoot, ...rel.split('/'))
+    if (!fs.existsSync(full)) {
+      errors.push(`Missing Android launcher drawable: android/app/src/main/res/${rel}`)
+      continue
+    }
+    const xml = fs.readFileSync(full, 'utf8')
+    assert(/<vector\b/i.test(xml), `${rel} must declare <vector>`)
+    assert(/android:viewportWidth="108"/.test(xml) && /android:viewportHeight="108"/.test(xml), `${rel} must use 108x108 adaptive viewport`)
+    const upper = xml.toUpperCase()
+    for (const hex of colors) {
+      assert(upper.includes(hex), `${rel} must include color ${hex}`)
+    }
+  }
+
+  // Also validate any optional raster mipmap-*dpi launcher PNGs if present.
+  for (const entry of fs.readdirSync(resRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^mipmap-[a-z0-9-]+dpi$/i.test(entry.name)) continue
+    const dirPath = path.join(resRoot, entry.name)
+    for (const file of fs.readdirSync(dirPath)) {
+      if (!file.endsWith('.png')) continue
+      const hdr = parsePngHeader(fs.readFileSync(path.join(dirPath, file)), `android/${entry.name}/${file}`)
+      if (hdr) {
+        assert(hdr.width === hdr.height && hdr.width >= 36, `android/${entry.name}/${file} must be square >=36px`)
+      }
+    }
+  }
+}
+
 checkSvgMaster()
 checkWindowsIcoAndPng()
+checkMacOsIcns()
+checkAndroidMipmaps()
 
 if (errors.length > 0) {
   console.error(`[verify-icons] FAILED (${errors.length} error(s)):`)
@@ -127,5 +259,7 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `[verify-icons] PASS: 1024px SVG master (${REQUIRED_GROUP_IDS.join(', ')}), 9-size Windows ICO (${EXPECTED_ICO_SIZES.join(',')}) and 512px RGBA PNG verified.`
+  `[verify-icons] PASS: 1024px SVG master (${REQUIRED_GROUP_IDS.join(', ')}), ` +
+    `9-size Windows ICO (${EXPECTED_ICO_SIZES.join(',')}), 512px RGBA PNG, ` +
+    `11-chunk macOS ICNS (16..1024px) and Android adaptive mipmaps verified.`
 )

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import {
   Archive,
   ArchiveRestore,
@@ -15,6 +15,7 @@ import { getApi } from '../lib/api'
 import { formatDueCountdown } from '../lib/formatters'
 import {
   formatMoneyDisplay,
+  maskCount,
   maskLast4,
   maskPercent,
   maskProgressWidth,
@@ -24,7 +25,10 @@ import { useAppStore } from '../stores/useAppStore'
 import { Badge } from '../components/common/Badge'
 import { ConfirmDialog } from '../components/common/ConfirmDialog'
 import { Money } from '../components/common/Money'
-import { CardFormModal } from '../components/forms/CardFormModal'
+
+const CardFormModal = lazy(() =>
+  import('../components/forms/CardFormModal').then((m) => ({ default: m.CardFormModal }))
+)
 
 export function CardsView() {
   const snapshot = useAppStore((s) => s.snapshot)
@@ -356,11 +360,7 @@ export function CardsView() {
                                 <div
                                   className="h-full rounded-full"
                                   style={{
-                                    width: `${
-                                      fee.mode === 'spend_amount'
-                                        ? maskProgressWidth(fee.progressBps, privacyMode)
-                                        : Math.min(100, fee.progressBps / 100)
-                                    }%`,
+                                    width: `${maskProgressWidth(fee.progressBps, privacyMode)}%`,
                                     backgroundColor: fee.met || fee.waived ? 'var(--success)' : 'var(--accent)'
                                   }}
                                 />
@@ -368,8 +368,8 @@ export function CardsView() {
                               <div className="tabular-nums text-[11px]" style={{ color: 'var(--text-muted)' }}>
                                 {fee.mode === 'swipe_count'
                                   ? t(locale, 'cards.annualFeeSwipeProgress', {
-                                      current: fee.current,
-                                      target: fee.target
+                                      current: maskCount(fee.current, privacyMode),
+                                      target: maskCount(fee.target, privacyMode)
                                     })
                                   : t(locale, 'cards.annualFeeSpendProgress', {
                                       current: formatMoneyDisplay(fee.current, card.currency, privacyMode),
@@ -402,11 +402,15 @@ export function CardsView() {
         </div>
       )}
 
-      <CardFormModal
-        open={formOpen}
-        editingCard={editingCard}
-        onClose={() => setFormOpen(false)}
-      />
+      {formOpen && (
+        <Suspense fallback={null}>
+          <CardFormModal
+            open={formOpen}
+            editingCard={editingCard}
+            onClose={() => setFormOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <ConfirmDialog
         open={Boolean(deletingCard)}

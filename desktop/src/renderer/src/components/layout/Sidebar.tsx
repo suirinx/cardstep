@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react'
 import {
   CreditCard,
   Eye,
@@ -26,6 +27,7 @@ const NAV_ITEMS: Array<{ id: NavView; labelKey: I18nKey; Icon: typeof LayoutDash
 ]
 
 export function Sidebar() {
+  const bootstrap = useAppStore((s) => s.bootstrap)
   const activeView = useAppStore((s) => s.activeView)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const settings = useAppStore((s) => s.settings)
@@ -35,6 +37,7 @@ export function Sidebar() {
 
   const locale = settings.locale
   const resolvedTheme = resolveTheme(settings.theme)
+  const isMac = bootstrap?.platform === 'darwin'
 
   const togglePrivacy = () => {
     void updateSettings({ privacyMode: !settings.privacyMode })
@@ -64,8 +67,11 @@ export function Sidebar() {
       }}
     >
       <div
-        className="flex items-center gap-3 border-b px-4 py-4"
-        style={{ borderColor: 'var(--border-subtle)' }}
+        className={`flex items-center gap-3 border-b px-4 ${isMac ? 'pt-9 pb-4' : 'py-4'}`}
+        style={{
+          borderColor: 'var(--border-subtle)',
+          ...(isMac ? ({ WebkitAppRegion: 'drag' } as CSSProperties) : {})
+        }}
       >
         <BrandMark size={30} />
         <div className="min-w-0">
@@ -102,7 +108,18 @@ export function Sidebar() {
               }}
             >
               <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="truncate">{t(locale, labelKey)}</span>
+              <span className="min-w-0 flex-1 truncate">{t(locale, labelKey)}</span>
+              {isMac && id === 'settings' && (
+                <kbd
+                  className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-muted)'
+                  }}
+                >
+                  ⌘,
+                </kbd>
+              )}
             </button>
           )
         })}

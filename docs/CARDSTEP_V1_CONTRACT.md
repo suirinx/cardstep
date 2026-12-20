@@ -1,7 +1,7 @@
 # 卡阶 · CardStep v1.0 Canonical Cross-Platform Contract
 
-> Single source of truth shared by `desktop/` (Windows Electron 45 + `node:sqlite`) and `android/` (Kotlin + Jetpack Compose Material 3).
-> Both platforms MUST follow this contract verbatim so `.csbackup` backups and WebDAV/LAN encrypted sync converge 100% deterministically.
+> Single source of truth shared by `desktop/` (Windows & macOS Electron 45 + `node:sqlite`) and `android/` (Kotlin + Jetpack Compose Material 3).
+> All platforms MUST follow this contract verbatim so `.csbackup` backups and Cloud Drive / WebDAV / LAN encrypted sync interoperate 100% identically.
 
 ---
 
@@ -157,6 +157,7 @@ Binary layout (streaming 64 KiB chunks, O(1) RAM):
    }
    ```
 4. Key derivation:
+   - Unified minimum passphrase length: **`>= 6` characters** (enforced consistently across `.csbackup` export, Cloud Drive sync, and WebDAV sync on both Desktop and Android).
    - `masterKey = scrypt(UTF8(passphrase), salt, N=16384, r=8, p=1, dkLen=32)`
    - `fileKey = HKDF-SHA256(ikm=masterKey, salt=salt, info=UTF8("cardstep-v1-csbackup-file-key"), length=32)`
 5. AAD: `concat(magic, uint32BE(headerLen), headerBytes)`
@@ -165,7 +166,7 @@ Binary layout (streaming 64 KiB chunks, O(1) RAM):
 
 ---
 
-## 5. Encrypted Cross-Device Sync Contract (WebDAV + LAN Wi-Fi)
+## 5. Encrypted Cross-Device Sync Contract (Cloud Drive File Sync + WebDAV + LAN Wi-Fi)
 - **Envelope (`CardStepSyncEnvelopeV1`, UTF-8 JSON)**:
   ```json
   {
@@ -180,20 +181,32 @@ Binary layout (streaming 64 KiB chunks, O(1) RAM):
     "dismissals": [ ... ]
   }
   ```
-- **Deterministic Merge Algorithm (100% Convergent, Zero Alias Complexity)**:
-  - `credit_cards`, `card_statements`, `installment_plans`: keyed by `id` (and `(card_id, cycle_month)` for statements) -> **Last-Write-Wins by `(updated_at DESC, id ASC)`**, preserving `archived_at` / `status` cleanly.
-  - `card_transactions`: immutable append-only union keyed by `id`; `updated_at` LWW only for note/category edits; reversals always win once present.
-  - `reminder_dismissals`: set union keyed by `dedupe_key`.
-  - Merge is associative, commutative, and idempotent (`merge(A, B) == merge(B, A)`).
-- **Wire / WebDAV Encryption**:
-  - Same binary envelope format as `.csbackup`, with magic `"CSSYNC01"` and HKDF `info = "cardstep-v1-sync-key"`.
-  - **WebDAV**: stores single encrypted object `cardstep-sync-v1.enc` in user's chosen WebDAV URL (HTTPS required, `safeStorage` / Android Keystore encrypted password & sync passphrase, bounded retry on 423/503, pull-merge-push atomic flow).
-  - **LAN Wi-Fi Direct**: Desktop starts ephemeral local HTTP server on LAN IP + random port with one-time 6-digit pairing code (displayed as QR + 6-digit code) expiring in 5 minutes; Android scans QR or enters host:port + 6-digit code -> exchanges `POST /api/sync/v1/exchange` with `CSSYNC01`-encrypted `CardStepSyncEnvelopeV1` (both sides merge atomically and return merged encrypted envelope!).
+- **Wire & File Encryption (`CSSYNC01`)**:
+  - Same binary envelope layout as `.csbackup` (streaming-safe `AES-256-GCM`, gzip-compressed UTF-8 `CardStepSyncEnvelopeV1`), with magic `"CSSYNC01"` and HKDF `info = "cardstep-v1-sync-key"` (`scrypt` `N=16384, r=8, p=1, dkLen=32`).
+  - Unified minimum passphrase length: **`>= 6` characters** across Cloud Drive sync, WebDAV sync, and `.csbackup` export on both Desktop and Android.
+  - Canonical encrypted sync object filename across Cloud Drive and WebDAV: `cardstep-sync-v1.enc`.
+- **Locked Direct Overwrite Sync Mode (ALL Transports: Cloud Drive, WebDAV, LAN Wi-Fi)**:
+  - Every cross-device sync transfer uses an explicit, user-confirmed **direct overwrite** model (zero hidden background merges):
+  - **`push_overwrite`**: Encrypts the full local `CardStepSyncEnvelopeV1` (`CSSYNC01`) and overwrites the remote sync file (or pushes to the paired LAN peer) ONLY after explicit user confirmation (`confirmOverwrite === true`; fail-closed with `OVERWRITE_CONFIRMATION_REQUIRED` when unconfirmed).
+  - **`pull_overwrite`**:
+    1. Fetches, decrypts, and validates the remote `CSSYNC01` envelope before touching local state.
+    2. Requires mandatory user confirmation (`confirmOverwrite === true`); MUST fail closed with `OVERWRITE_CONFIRMATION_REQUIRED` if unconfirmed.
+    3. Automatically creates a local pre-overwrite SQLite safety backup of the live ledger before applying changes.
+    4. Atomically replaces all 5 ledger tables (`credit_cards`, `card_statements`, `card_transactions`, `installment_plans`, `reminder_dismissals`) inside a single FK-safe transaction (clearing children before parents, inserting parents before children, and verifying `PRAGMA foreign_key_check` is empty before committing).
+- **Supported Transports**:
+  - **Cloud Drive File Sync (`Google Drive` / `OneDrive` / `iCloud Drive`)**:
+    - **Desktop (Windows & macOS)**: Targets `<drive>/CardStepSync/cardstep-sync-v1.enc` inside the user's local synced cloud-drive directory (auto-detected or user-selected), writing atomically via temporary file + rename. Zero third-party OAuth tokens or cloud SDKs are required; the OS cloud-drive client syncs the ciphertext file.
+    - **Android**: Uses Android Storage Access Framework (SAF) with persistable URI permissions; bound SAF folder trees (`ACTION_OPEN_DOCUMENT_TREE`) resolve or create `CardStepSync/cardstep-sync-v1.enc` matching Desktop's exact layout (and direct single-document SAF bindings target the exact same `CSSYNC01`-encrypted `cardstep-sync-v1.enc` file in Google Drive, OneDrive, or any compatible system document provider).
+  - **WebDAV**: Stores the single `CSSYNC01`-encrypted `cardstep-sync-v1.enc` object at the user's chosen HTTPS WebDAV URL (`safeStorage` on Windows/macOS and Android Keystore on mobile for credentials & passphrase; bounded retry on HTTP 423/503; explicit `push_overwrite` / `pull_overwrite`).
+  - **LAN Wi-Fi Direct**: Desktop starts an ephemeral local HTTP server on LAN IP + random port with a one-time 6-digit pairing code (displayed as QR + 6-digit code) expiring in 5 minutes; Android scans QR or enters `host:port` + 6-digit code to run explicit `push_overwrite` or `pull_overwrite` with `CSSYNC01`-encrypted `CardStepSyncEnvelopeV1`, enforcing confirmation and automatic pre-overwrite local SQLite backup on the receiving device.
 
 ---
 
 ## 6. Security, Privacy & Quality Redlines
 - **Privacy Mode & Canary `8362517`**: When Privacy Mode is ON, ZERO amounts, credit limits, last4 digits, card memos, or canary `8362517` may appear in views, modals, inputs, OS notifications, logs, or tray tooltips. Normal unlocked screenshots MUST remain allowed!
 - **App Lock**: Local PIN (`scrypt` salted hash + exponential backoff after 5 failures) + optional Android BiometricPrompt; Android lock screen uses top-most `FailClosedLockDialog` (`SecureFlagPolicy.SecureOn` ONLY on lock dialog, `LocalAppLocked` gating all child dialogs).
-- **Desktop Packaging**: 5/5 Electron Fuses (`RunAsNode=false`, `EnableCookieEncryption=true`, `EnableNodeOptionsEnvironmentVariable=false`, `EnableNodeCliInspectArguments=false`, `OnlyLoadAppFromAsar=true`), Setup uses `compression: maximum`, Portable uses `compression: normal` (fast launch), `smoke:packaged` + `zh-CN` & `en` Playwright E2E passing!
+- **Desktop Packaging (Windows & macOS)**:
+  - **Electron Fuses (5/5)**: `RunAsNode=false`, `EnableCookieEncryption=true`, `EnableNodeOptionsEnvironmentVariable=false`, `EnableNodeCliInspectArguments=false`, `OnlyLoadAppFromAsar=true`, applied and read back via `@electron/fuses` on both Windows `.exe` and macOS `.app` bundles.
+  - **Windows (x64)**: NSIS Setup (`compression: maximum`) + Portable (`compression: normal` for fast launch), locale pruning keeping ONLY `en-US.pak` and `zh-CN.pak`, `analyze:bundle` verifying 0 `.icns` inside `app.asar`, plus `smoke:packaged` and `zh-CN`/`en` Playwright E2E passing.
+  - **macOS (`arm64` & `x64`)**: Packaged strictly on GitHub Actions `macos-latest` CI as `CardStep-1.0.0-mac-arm64.dmg` (Apple Silicon) and `CardStep-1.0.0-mac-x64.dmg` (Intel), with 11-chunk `desktop/resources/icon.icns` (excluded from `app.asar`), unused `.lproj` pruning (keeping `en`/`en_US`/`zh_CN`/`zh-Hans`/`Base`), 5/5 Electron Fuses read-back verification, and minimal `desktop/build/entitlements.mac.plist` (`allow-jit`, `network.client`, `network.server`) applied via ad-hoc bundle seal in `afterPack` (`prune-locales.cjs`) with strict `--deep --strict` verification on both `arm64` and `x64` `.app` bundles.
 - **Android Packaging**: Zero-GMS, ABI Splits (`arm64-v8a` / `armeabi-v7a` / `universal`), 16 KB ELF64 aligned (`check-apk-16kb.py` 0 failures), Baseline Profile, Lint **0 Errors / 0 Warnings / 0 Hints**, ABI-aware Software Updates targeting `https://api.github.com/repos/suirinx/cardstep/releases/latest`!

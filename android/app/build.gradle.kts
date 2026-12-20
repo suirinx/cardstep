@@ -121,6 +121,11 @@ android {
             excludes += "/org/bouncycastle/x509/CertPathReviewerMessages*.properties"
             excludes += "/DebugProbesKt.bin"
             excludes += "/kotlin-tooling-metadata.json"
+            excludes += "META-INF/*.version"
+            excludes += "META-INF/androidx/**/LICENSE.txt"
+            excludes += "kotlin/*.kotlin_builtins"
+            excludes += "kotlin/**/*.kotlin_builtins"
+            excludes += "META-INF/com.google.dagger_dagger.version"
         }
     }
 
@@ -162,7 +167,6 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)

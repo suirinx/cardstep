@@ -3,14 +3,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { decryptSyncJson, encryptSyncJson, isServiceError } from '../../src/main/services/crypto/envelopeCrypto'
-import type { SyncDataPort } from '../../src/main/services/ports'
+import type { PreOverwriteBackupResult, SyncDataPort } from '../../src/main/services/ports'
+import { SyncOverwriteTokenStore } from '../../src/main/services/sync/overwriteGuard'
 import {
   SyncCredentialStore,
+  validateWebdavUrl,
   type SecretCipher,
   type WebdavCredentials
 } from '../../src/main/services/sync/syncCredentialStore'
 import {
-  syncNow,
+  buildWebdavObjectUrl,
+  executeWebdavOverwrite,
+  previewWebdavOverwrite,
   test as testWebdav,
   WEBDAV_SYNC_OBJECT,
   type FetchFn
@@ -76,7 +80,7 @@ function makeEnvelope(deviceId: string, cards: CreditCardRow[]): CardStepSyncEnv
 class MemorySyncPort implements SyncDataPort {
   private readonly id: string
   state: CardStepSyncEnvelopeV1
-  applyCalls = 0
+  replaceCalls = 0
 
   constructor(deviceId: string, initial: CardStepSyncEnvelopeV1) {
     this.id = deviceId
@@ -91,9 +95,13 @@ class MemorySyncPort implements SyncDataPort {
     return structuredClone(this.state)
   }
 
-  applyEnvelope(envelope: CardStepSyncEnvelopeV1): void {
-    this.applyCalls += 1
+  replaceAllFromEnvelope(envelope: CardStepSyncEnvelopeV1): void {
+    this.replaceCalls += 1
     this.state = structuredClone(envelope)
+  }
+
+  applyEnvelope(envelope: CardStepSyncEnvelopeV1): void {
+    this.replaceAllFromEnvelope(envelope)
   }
 }
 
@@ -137,8 +145,14 @@ describe('SyncCredentialStore', () => {
     expect(initial.secureStorageAvailable).toBe(true)
 
     await expectErrorCode(
-      store.saveConfig({ url: 'http://insecure.example.com/dav', username: 'u', password: 'p', passphrase: 's' }),
+      store.saveConfig({ url: 'http://insecure.example.com/dav', username: 'u', password: 'p', passphrase: 'secret-pass' }),
       'HTTPS_REQUIRED'
+    )
+
+    // Short passphrase (< 6 chars) rejected with VALIDATION_ERROR (D-2)
+    await expectErrorCode(
+      store.saveConfig({ url: 'https://dav.example.com/cardstep', username: 'alice', password: 'p', passphrase: '12345' }),
+      'VALIDATION_ERROR'
     )
 
     const saved = await store.saveConfig({
@@ -194,14 +208,14 @@ describe('SyncCredentialStore', () => {
         url: 'https://dav.example.com/cardstep',
         username: 'alice',
         password: 'p',
-        passphrase: 's'
+        passphrase: 'secret-pass'
       }),
       'SECURE_STORAGE_UNAVAILABLE'
     )
   })
 })
 
-describe('webdavSync', () => {
+describe('webdavSync (Direct Overwrite Preview + Confirmed Execute)', () => {
   it('rejects non-HTTPS URLs with HTTPS_REQUIRED without calling fetch', async () => {
     let called = false
     const mockFetch: FetchFn = async () => {
@@ -209,9 +223,16 @@ describe('webdavSync', () => {
       return new Response(null, { status: 200 })
     }
     const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', []))
+    const tokenStore = new SyncOverwriteTokenStore()
 
     await expectErrorCode(
-      syncNow(port, { ...BASE_CREDS, url: 'http://dav.example.com/cardstep' }, { fetch: mockFetch }),
+      previewWebdavOverwrite(
+        port,
+        { ...BASE_CREDS, url: 'http://dav.example.com/cardstep' },
+        'push_overwrite',
+        tokenStore,
+        { fetch: mockFetch }
+      ),
       'HTTPS_REQUIRED'
     )
     await expectErrorCode(
@@ -248,102 +269,164 @@ describe('webdavSync', () => {
     expect(r2).toEqual({ reachable: true, remoteExists: true })
   })
 
-  it('pushes encrypted CSSYNC01 blob when remote returns 404 (empty remote)', async () => {
+  it('executes two-step push_overwrite (CSSYNC01 PUT) and rejects unconfirmed or reused tokens fail-closed', async () => {
     const cardA = makeCard('11111111-1111-4111-8111-111111111111', 'Local Card', '2026-01-10T00:00:00.000Z')
     const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', [cardA]))
+    const tokenStore = new SyncOverwriteTokenStore()
 
     let uploaded: Buffer | null = null
-    let sawIfMatch = false
+    let backupCalls = 0
+    const createBackup = (): PreOverwriteBackupResult => {
+      backupCalls += 1
+      return { filePath: '/tmp/bak.sqlite', fileName: 'pre-overwrite-20260115-100000.sqlite' }
+    }
 
     const mockFetch: FetchFn = async (input, init) => {
       expect(String(input)).toBe(`https://dav.example.com/cardstep/${WEBDAV_SYNC_OBJECT}`)
       const method = init?.method ?? 'GET'
       if (method === 'GET') return new Response(null, { status: 404 })
       if (method === 'PUT') {
-        const headers = new Headers(init?.headers)
-        sawIfMatch = headers.has('if-match')
         uploaded = Buffer.from(init?.body as Uint8Array)
         return new Response(null, { status: 201 })
       }
       return new Response(null, { status: 500 })
     }
 
-    const report = await syncNow(port, BASE_CREDS, {
-      fetch: mockFetch,
-      now: () => new Date('2026-01-15T10:00:00.000Z')
+    const preview = await previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
+      fetch: mockFetch
     })
+    expect(preview.remoteExists).toBe(false)
+    expect(preview.localCounts.cards).toBe(1)
+    expect(preview.requiresConfirmation).toBe(true)
 
+    // Unconfirmed overwrite rejected fail-closed
+    await expectErrorCode(
+      executeWebdavOverwrite(
+        port,
+        BASE_CREDS,
+        { direction: 'push_overwrite', previewToken: preview.previewToken, confirmedOverwrite: false },
+        tokenStore,
+        createBackup,
+        { fetch: mockFetch }
+      ),
+      'OVERWRITE_CONFIRMATION_REQUIRED'
+    )
+    expect(uploaded).toBeNull()
+
+    // Confirmed overwrite succeeds
+    const report = await executeWebdavOverwrite(
+      port,
+      BASE_CREDS,
+      { direction: 'push_overwrite', previewToken: preview.previewToken, confirmedOverwrite: true },
+      tokenStore,
+      createBackup,
+      { fetch: mockFetch, now: () => new Date('2026-01-15T10:00:00.000Z') }
+    )
     expect(report).toEqual({
       pulled: false,
       pushed: true,
+      direction: 'push_overwrite',
       cards: 1,
       transactions: 0,
       statements: 0,
       installments: 0,
+      backupFileName: null,
       finishedAt: '2026-01-15T10:00:00.000Z'
     })
-    expect(sawIfMatch).toBe(false)
+    expect(backupCalls).toBe(0)
     expect(uploaded).not.toBeNull()
     const decoded = (await decryptSyncJson(uploaded!, BASE_CREDS.passphrase)) as CardStepSyncEnvelopeV1
     expect(decoded.cards.map((c) => c.id)).toEqual([cardA.id])
+
+    // Reusing consumed token fails closed
+    await expectErrorCode(
+      executeWebdavOverwrite(
+        port,
+        BASE_CREDS,
+        { direction: 'push_overwrite', previewToken: preview.previewToken, confirmedOverwrite: true },
+        tokenStore,
+        createBackup,
+        { fetch: mockFetch }
+      ),
+      'OVERWRITE_CONFIRMATION_REQUIRED'
+    )
   })
 
-  it('pulls remote, merges deterministically, applies locally, and pushes with If-Match etag', async () => {
+  it('executes pull_overwrite directly replacing local DB after automatic pre-overwrite backup (no merge)', async () => {
     const cardA = makeCard('11111111-1111-4111-8111-111111111111', 'Local Card', '2026-01-10T00:00:00.000Z')
     const cardB = makeCard('22222222-2222-4222-8222-222222222222', 'Remote Card', '2026-01-11T00:00:00.000Z')
     const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', [cardA]))
     const remoteBlob = await encryptSyncJson(makeEnvelope('dev-b', [cardB]), BASE_CREDS.passphrase)
+    const tokenStore = new SyncOverwriteTokenStore()
 
-    let putIfMatch: string | null = null
-    let pushedBlob: Buffer | null = null
+    const events: string[] = []
+    const trackedPort: SyncDataPort = {
+      deviceId: () => port.deviceId(),
+      exportEnvelope: () => port.exportEnvelope(),
+      replaceAllFromEnvelope: (env) => {
+        events.push('replace')
+        port.replaceAllFromEnvelope(env)
+      },
+      applyEnvelope: (env) => port.applyEnvelope(env)
+    }
+
+    const createBackup = (): PreOverwriteBackupResult => {
+      events.push('backup')
+      return { filePath: '/tmp/pre-overwrite-20260115-100000.sqlite', fileName: 'pre-overwrite-20260115-100000.sqlite' }
+    }
 
     const mockFetch: FetchFn = async (_input, init) => {
-      const method = init?.method ?? 'GET'
-      if (method === 'GET') {
-        return new Response(new Uint8Array(remoteBlob), { status: 200, headers: { ETag: '"etag-v1"' } })
-      }
-      if (method === 'PUT') {
-        putIfMatch = new Headers(init?.headers).get('if-match')
-        pushedBlob = Buffer.from(init?.body as Uint8Array)
-        return new Response(null, { status: 204 })
+      if ((init?.method ?? 'GET') === 'GET') {
+        return new Response(new Uint8Array(remoteBlob), { status: 200 })
       }
       return new Response(null, { status: 500 })
     }
 
-    const report = await syncNow(port, BASE_CREDS, { fetch: mockFetch })
-    expect(report.pulled).toBe(true)
-    expect(report.pushed).toBe(true)
-    expect(report.cards).toBe(2)
-    expect(port.applyCalls).toBe(1)
-    expect(port.state.cards.map((c) => c.id)).toEqual([cardA.id, cardB.id])
-    expect(putIfMatch).toBe('"etag-v1"')
+    const preview = await previewWebdavOverwrite(trackedPort, BASE_CREDS, 'pull_overwrite', tokenStore, {
+      fetch: mockFetch
+    })
+    expect(preview.remoteExists).toBe(true)
+    expect(preview.remoteCounts?.cards).toBe(1)
 
-    const pushed = (await decryptSyncJson(pushedBlob!, BASE_CREDS.passphrase)) as CardStepSyncEnvelopeV1
-    expect(pushed.cards.map((c) => c.id)).toEqual([cardA.id, cardB.id])
+    const report = await executeWebdavOverwrite(
+      trackedPort,
+      BASE_CREDS,
+      { direction: 'pull_overwrite', previewToken: preview.previewToken, confirmedOverwrite: true },
+      tokenStore,
+      createBackup,
+      { fetch: mockFetch }
+    )
+
+    expect(events).toEqual(['backup', 'replace'])
+    expect(report.pulled).toBe(true)
+    expect(report.pushed).toBe(false)
+    expect(report.direction).toBe('pull_overwrite')
+    expect(report.backupFileName).toBe('pre-overwrite-20260115-100000.sqlite')
+    expect(port.replaceCalls).toBe(1)
+    // Direct overwrite: cardA is completely replaced by cardB!
+    expect(port.state.cards.map((c) => c.id)).toEqual([cardB.id])
   })
 
   it('retries HTTP 423 / 503 up to 3 times with exponential backoff, and throws REMOTE_BUSY if still locked', async () => {
     const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', []))
+    const tokenStore = new SyncOverwriteTokenStore()
     const sleeps: number[] = []
     let getAttempts = 0
 
-    const flakyFetch: FetchFn = async (_input, init) => {
-      if ((init?.method ?? 'GET') === 'GET') {
-        getAttempts += 1
-        if (getAttempts <= 3) return new Response(null, { status: getAttempts === 2 ? 503 : 423 })
-        return new Response(null, { status: 404 })
-      }
-      return new Response(null, { status: 201 })
+    const flakyFetch: FetchFn = async () => {
+      getAttempts += 1
+      if (getAttempts <= 3) return new Response(null, { status: getAttempts === 2 ? 503 : 423 })
+      return new Response(null, { status: 404 })
     }
 
-    const report = await syncNow(port, BASE_CREDS, {
+    const preview = await previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
       fetch: flakyFetch,
       sleep: async (ms) => {
         sleeps.push(ms)
       },
       baseBackoffMs: 100
     })
-    expect(report.pushed).toBe(true)
+    expect(preview.remoteExists).toBe(false)
     expect(getAttempts).toBe(4) // 1 initial + 3 retries
     expect(sleeps).toEqual([100, 200, 400])
 
@@ -351,7 +434,7 @@ describe('webdavSync', () => {
     const sleeps2: number[] = []
     const alwaysBusy: FetchFn = async () => new Response(null, { status: 423 })
     await expectErrorCode(
-      syncNow(port, BASE_CREDS, {
+      previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
         fetch: alwaysBusy,
         sleep: async (ms) => {
           sleeps2.push(ms)
@@ -363,62 +446,82 @@ describe('webdavSync', () => {
     expect(sleeps2).toEqual([50, 100, 200])
   })
 
-  it('handles HTTP 412 conflict by re-pulling and merging once', async () => {
-    const cardA = makeCard('11111111-1111-4111-8111-111111111111', 'Local Card', '2026-01-10T00:00:00.000Z')
-    const cardB = makeCard('22222222-2222-4222-8222-222222222222', 'Remote v1', '2026-01-11T00:00:00.000Z')
-    const cardC = makeCard('33333333-3333-4333-8333-333333333333', 'Remote v2', '2026-01-12T00:00:00.000Z')
-
-    const blobV1 = await encryptSyncJson(makeEnvelope('dev-b', [cardB]), BASE_CREDS.passphrase)
-    const blobV2 = await encryptSyncJson(makeEnvelope('dev-c', [cardB, cardC]), BASE_CREDS.passphrase)
-
-    const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', [cardA]))
-    let getCount = 0
-    let putCount = 0
-    const seenIfMatch: Array<string | null> = []
-
-    const mockFetch: FetchFn = async (_input, init) => {
-      const method = init?.method ?? 'GET'
-      if (method === 'GET') {
-        getCount += 1
-        if (getCount === 1) {
-          return new Response(new Uint8Array(blobV1), { status: 200, headers: { ETag: '"v1"' } })
-        }
-        return new Response(new Uint8Array(blobV2), { status: 200, headers: { ETag: '"v2"' } })
-      }
-      if (method === 'PUT') {
-        putCount += 1
-        seenIfMatch.push(new Headers(init?.headers).get('if-match'))
-        if (putCount === 1) return new Response(null, { status: 412 })
-        return new Response(null, { status: 204 })
-      }
-      return new Response(null, { status: 500 })
-    }
-
-    const report = await syncNow(port, BASE_CREDS, { fetch: mockFetch })
-    expect(getCount).toBe(2)
-    expect(putCount).toBe(2)
-    expect(seenIfMatch).toEqual(['"v1"', '"v2"'])
-    expect(report.cards).toBe(3)
-    expect(port.state.cards.map((c) => c.id)).toEqual([cardA.id, cardB.id, cardC.id])
-  })
-
-  it('maps 401/403 to AUTH_FAILED and fetch rejection to NETWORK_ERROR', async () => {
+  it('maps 401/403 to AUTH_FAILED, 404 on pull execute to NOT_FOUND, and fetch rejection to NETWORK_ERROR', async () => {
     const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', []))
+    const tokenStore = new SyncOverwriteTokenStore()
+    const createBackup = (): PreOverwriteBackupResult => ({ filePath: '/tmp/b.sqlite', fileName: 'b.sqlite' })
+
     await expectErrorCode(
-      syncNow(port, BASE_CREDS, { fetch: async () => new Response(null, { status: 401 }) }),
+      previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
+        fetch: async () => new Response(null, { status: 401 })
+      }),
       'AUTH_FAILED'
     )
     await expectErrorCode(
-      syncNow(port, BASE_CREDS, { fetch: async () => new Response(null, { status: 403 }) }),
+      previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
+        fetch: async () => new Response(null, { status: 403 })
+      }),
       'AUTH_FAILED'
     )
     await expectErrorCode(
-      syncNow(port, BASE_CREDS, {
+      previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
         fetch: async () => {
           throw new TypeError('ECONNREFUSED')
         }
       }),
       'NETWORK_ERROR'
     )
+
+    const emptyPullPreview = await previewWebdavOverwrite(port, BASE_CREDS, 'pull_overwrite', tokenStore, {
+      fetch: async () => new Response(null, { status: 404 })
+    })
+    expect(emptyPullPreview.remoteExists).toBe(false)
+    await expectErrorCode(
+      executeWebdavOverwrite(
+        port,
+        BASE_CREDS,
+        { direction: 'pull_overwrite', previewToken: emptyPullPreview.previewToken, confirmedOverwrite: true },
+        tokenStore,
+        createBackup,
+        { fetch: async () => new Response(null, { status: 404 }) }
+      ),
+      'NOT_FOUND'
+    )
+  })
+
+  it('normalizes full object URL ending in /cardstep-sync-v1.enc, enforces >=6 passphrase, and blocks HTTP downgrade redirects (D-2 & D-4)', async () => {
+    expect(validateWebdavUrl('https://dav.example.com/cardstep/cardstep-sync-v1.enc')).toBe(
+      'https://dav.example.com/cardstep'
+    )
+    expect(buildWebdavObjectUrl('https://dav.example.com/cardstep/cardstep-sync-v1.enc')).toBe(
+      `https://dav.example.com/cardstep/${WEBDAV_SYNC_OBJECT}`
+    )
+    expect(buildWebdavObjectUrl('https://dav.example.com/cardstep-sync-v1.enc')).toBe(
+      `https://dav.example.com/${WEBDAV_SYNC_OBJECT}`
+    )
+
+    const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', []))
+    const tokenStore = new SyncOverwriteTokenStore()
+
+    // Short passphrase rejected (D-2)
+    await expectErrorCode(
+      previewWebdavOverwrite(port, { ...BASE_CREDS, passphrase: 'short' }, 'push_overwrite', tokenStore),
+      'VALIDATION_ERROR'
+    )
+
+    // Redirects (especially HTTPS -> HTTP downgrade) rejected with HTTPS_REQUIRED and redirect='manual' passed
+    let seenRedirect: RequestInit['redirect']
+    const redirectFetch: FetchFn = async (_input, init) => {
+      seenRedirect = init?.redirect
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'http://downgraded.example.com/cardstep-sync-v1.enc' }
+      })
+    }
+    await expectErrorCode(
+      previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, { fetch: redirectFetch }),
+      'HTTPS_REQUIRED'
+    )
+    expect(seenRedirect).toBe('manual')
   })
 })

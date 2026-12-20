@@ -1,11 +1,16 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import {
   AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpFromLine,
   BookOpen,
   CheckCircle2,
   Cloud,
   Download,
   ExternalLink,
+  EyeOff,
+  FolderOpen,
+  HardDrive,
   HardDriveDownload,
   HardDriveUpload,
   Info,
@@ -14,6 +19,7 @@ import {
   RefreshCw,
   Shield,
   SlidersHorizontal,
+  Upload,
   Wifi
 } from 'lucide-react'
 import type { ErrorCode } from '@shared/ipc'
@@ -21,19 +27,27 @@ import { t, translateError, type I18nKey } from '@shared/i18n'
 import {
   APP_VERSION,
   CURRENCIES,
+  MIN_PASSPHRASE_LENGTH,
   type AppLocale,
+  type CloudDriveProvider,
+  type CloudFolderStatus,
   type CurrencyCode,
+  type DetectedCloudFolder,
+  type LanSyncMode,
+  type SyncOverwriteDirection,
+  type SyncOverwritePreview,
   type ThemePreference,
   type UpdateCheckResult,
   type UpdateDownloadResult,
   type WebdavStatus
 } from '@shared/types'
 import { getApi } from '../lib/api'
-import { formatBytes, formatCountdown } from '../lib/privacy'
+import { formatBytes, formatCountdown, maskCount, maskText } from '../lib/privacy'
 import { useAppStore } from '../stores/useAppStore'
 import { Badge } from '../components/common/Badge'
 import { BrandMark } from '../components/common/BrandMark'
 import { ConfirmDialog } from '../components/common/ConfirmDialog'
+import { SensitiveInput } from '../components/common/SensitiveInput'
 
 type SettingsTab = 'sync' | 'backup' | 'security' | 'preferences' | 'guide' | 'about'
 
@@ -48,9 +62,24 @@ const TABS: Array<{ id: SettingsTab; labelKey: I18nKey; Icon: typeof Cloud }> = 
 
 const IDLE_LOCK_OPTIONS = [0, 1, 3, 5, 10, 15, 30, 60]
 
+function cloudProviderLabelKey(provider: CloudDriveProvider): I18nKey {
+  switch (provider) {
+    case 'google_drive':
+      return 'settings.cloudProviderGoogle'
+    case 'onedrive':
+      return 'settings.cloudProviderOneDrive'
+    case 'icloud_drive':
+      return 'settings.cloudProviderICloud'
+    default:
+      return 'settings.cloudProviderCustom'
+  }
+}
+
 export function SettingsView() {
   const bootstrap = useAppStore((s) => s.bootstrap)
+  const snapshot = useAppStore((s) => s.snapshot)
   const settings = useAppStore((s) => s.settings)
+  const storage = useAppStore((s) => s.storage)
   const lock = useAppStore((s) => s.lock)
   const lanStatus = useAppStore((s) => s.lanStatus)
   const updateSettings = useAppStore((s) => s.updateSettings)
@@ -60,7 +89,18 @@ export function SettingsView() {
   const pushToast = useAppStore((s) => s.pushToast)
 
   const locale = settings.locale
+  const privacyMode = settings.privacyMode
+  const readOnly = storage.mode === 'read_only'
   const [activeTab, setActiveTab] = useState<SettingsTab>('sync')
+
+  // Cloud Drive Folder Sync state
+  const [detectedCloudFolders, setDetectedCloudFolders] = useState<DetectedCloudFolder[]>([])
+  const [cloudStatus, setCloudStatus] = useState<CloudFolderStatus | null>(null)
+  const [cloudProvider, setCloudProvider] = useState<CloudDriveProvider>('custom')
+  const [cloudRootPath, setCloudRootPath] = useState('')
+  const [cloudPassphrase, setCloudPassphrase] = useState('')
+  const [cloudError, setCloudError] = useState('')
+  const [cloudBusy, setCloudBusy] = useState(false)
 
   // WebDAV state
   const [webdav, setWebdav] = useState<WebdavStatus | null>(null)
@@ -71,8 +111,13 @@ export function SettingsView() {
   const [davError, setDavError] = useState('')
   const [davBusy, setDavBusy] = useState(false)
 
+  // Unified direct overwrite confirmation modal state
+  const [pendingOverwrite, setPendingOverwrite] = useState<SyncOverwritePreview | null>(null)
+  const [overwriteExecuting, setOverwriteExecuting] = useState(false)
+
   // LAN state
   const [lanBusy, setLanBusy] = useState(false)
+  const [pendingLanMode, setPendingLanMode] = useState<LanSyncMode | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   // Backup state
@@ -100,11 +145,21 @@ export function SettingsView() {
   useEffect(() => {
     let active = true
     const loadSync = async () => {
-      const [davRes, lanRes] = await Promise.all([
+      const [detectedRes, cloudRes, davRes, lanRes] = await Promise.all([
+        getApi().detectCloudSyncFolders(),
+        getApi().getCloudFolderStatus(),
         getApi().getWebdavStatus(),
         getApi().getLanStatus()
       ])
       if (!active) return
+      if (detectedRes.ok) {
+        setDetectedCloudFolders(detectedRes.data)
+      }
+      if (cloudRes.ok) {
+        setCloudStatus(cloudRes.data)
+        setCloudProvider(cloudRes.data.provider ?? 'custom')
+        setCloudRootPath(cloudRes.data.rootPath)
+      }
       if (davRes.ok) {
         setWebdav(davRes.data)
         setDavUrl(davRes.data.url)
@@ -129,9 +184,115 @@ export function SettingsView() {
     return () => window.clearInterval(timer)
   }, [lanStatus])
 
+  const handleSelectDetectedCloudFolder = (folder: DetectedCloudFolder) => {
+    setCloudProvider(folder.provider)
+    setCloudRootPath(folder.rootPath)
+    setCloudError('')
+  }
+
+  const handlePickCloudFolder = async () => {
+    if (cloudBusy) return
+    setCloudBusy(true)
+    setCloudError('')
+    try {
+      const res = await getApi().pickCloudSyncFolder()
+      if (!res.ok) {
+        if (res.code !== 'CANCELLED') {
+          setCloudError(translateError(locale, res.code))
+        }
+        return
+      }
+      setCloudProvider('custom')
+      setCloudRootPath(res.data.rootPath)
+    } finally {
+      setCloudBusy(false)
+    }
+  }
+
+  const handleSaveCloudFolder = async (e: FormEvent) => {
+    e.preventDefault()
+    if (cloudBusy) return
+    const trimmedPath = cloudRootPath.trim()
+    if (!trimmedPath) {
+      setCloudError(t(locale, 'settings.cloudNeedFolder'))
+      return
+    }
+    if (!cloudStatus?.hasPassphrase && cloudPassphrase.length === 0) {
+      setCloudError(t(locale, 'settings.cloudNeedPassphrase'))
+      return
+    }
+    if (cloudPassphrase.length > 0 && cloudPassphrase.length < MIN_PASSPHRASE_LENGTH) {
+      setCloudError(t(locale, 'settings.passphraseMin'))
+      return
+    }
+    setCloudBusy(true)
+    setCloudError('')
+    try {
+      const res = await getApi().saveCloudFolderConfig({
+        provider: cloudProvider,
+        rootPath: trimmedPath,
+        passphrase: cloudPassphrase.length > 0 ? cloudPassphrase : undefined
+      })
+      if (!res.ok) {
+        setCloudError(translateError(locale, res.code))
+        return
+      }
+      setCloudStatus(res.data)
+      setCloudRootPath(res.data.rootPath)
+      setCloudPassphrase('')
+      pushToast('success', t(locale, 'settings.cloudSavedToast'))
+    } finally {
+      setCloudBusy(false)
+    }
+  }
+
+  const handleClearCloudFolder = async () => {
+    if (cloudBusy) return
+    setCloudBusy(true)
+    setCloudError('')
+    try {
+      const res = await getApi().clearCloudFolderConfig()
+      if (!res.ok) {
+        setCloudError(translateError(locale, res.code))
+        return
+      }
+      setCloudStatus(res.data)
+      setCloudProvider('custom')
+      setCloudRootPath('')
+      setCloudPassphrase('')
+      pushToast('info', t(locale, 'settings.cloudClearedToast'))
+    } finally {
+      setCloudBusy(false)
+    }
+  }
+
+  const handlePreviewCloudOverwrite = async (direction: SyncOverwriteDirection) => {
+    if (cloudBusy || readOnly) return
+    setCloudBusy(true)
+    setCloudError('')
+    try {
+      const res = await getApi().previewCloudFolderOverwrite(direction)
+      if (!res.ok) {
+        setCloudError(translateError(locale, res.code))
+        return
+      }
+      setPendingOverwrite(res.data)
+    } finally {
+      setCloudBusy(false)
+    }
+  }
+
   const handleSaveWebdav = async (e: FormEvent) => {
     e.preventDefault()
     if (davBusy) return
+    if (!webdav?.hasPassphrase && davPhrase.length === 0) {
+      setDavError(t(locale, 'settings.cloudNeedPassphrase'))
+      return
+    }
+    if (davPhrase.length > 0 && davPhrase.length < MIN_PASSPHRASE_LENGTH) {
+      setDavError(t(locale, 'settings.passphraseMin'))
+      return
+    }
     setDavBusy(true)
     setDavError('')
     try {
@@ -194,38 +355,110 @@ export function SettingsView() {
     }
   }
 
-  const handleSyncWebdavNow = async () => {
-    if (davBusy) return
+  const handlePreviewWebdavOverwrite = async (direction: SyncOverwriteDirection) => {
+    if (davBusy || readOnly) return
     setDavBusy(true)
     setDavError('')
     try {
-      const res = await getApi().syncWebdavNow()
+      const res = await getApi().previewWebdavOverwrite(direction)
       if (!res.ok) {
         setDavError(translateError(locale, res.code))
         return
       }
-      const statusRes = await getApi().getWebdavStatus()
-      if (statusRes.ok) setWebdav(statusRes.data)
-      await refreshSnapshot()
-      pushToast(
-        'success',
-        t(locale, 'settings.webdavSyncDone', {
-          cards: res.data.cards,
-          txs: res.data.transactions,
-          stmts: res.data.statements,
-          insts: res.data.installments
-        })
-      )
+      setPendingOverwrite(res.data)
     } finally {
       setDavBusy(false)
     }
   }
 
-  const handleStartLan = async () => {
-    if (lanBusy) return
+  const handleConfirmOverwrite = async () => {
+    if (!pendingOverwrite || overwriteExecuting) return
+    setOverwriteExecuting(true)
+    const target = pendingOverwrite
+    try {
+      const res =
+        target.transport === 'cloud_folder'
+          ? await getApi().executeCloudFolderOverwrite({
+              direction: target.direction,
+              previewToken: target.previewToken,
+              confirmedOverwrite: true
+            })
+          : await getApi().executeWebdavOverwrite({
+              direction: target.direction,
+              previewToken: target.previewToken,
+              confirmedOverwrite: true
+            })
+
+      setPendingOverwrite(null)
+
+      if (!res.ok) {
+        const msg = translateError(locale, res.code)
+        if (target.transport === 'cloud_folder') {
+          setCloudError(msg)
+        } else {
+          setDavError(msg)
+        }
+        return
+      }
+
+      if (target.transport === 'cloud_folder') {
+        const [statusRes, detectedRes] = await Promise.all([
+          getApi().getCloudFolderStatus(),
+          getApi().detectCloudSyncFolders()
+        ])
+        if (statusRes.ok) setCloudStatus(statusRes.data)
+        if (detectedRes.ok) setDetectedCloudFolders(detectedRes.data)
+      } else {
+        const statusRes = await getApi().getWebdavStatus()
+        if (statusRes.ok) setWebdav(statusRes.data)
+      }
+
+      if (target.direction === 'pull_overwrite') {
+        await refreshSnapshot()
+        if (res.data.backupFileName) {
+          pushToast(
+            'success',
+            t(locale, 'settings.syncPullDoneWithBackup', {
+              backup: maskText(res.data.backupFileName, privacyMode)
+            })
+          )
+        } else {
+          pushToast(
+            'success',
+            t(locale, 'settings.syncPullDone', {
+              cards: maskCount(res.data.cards, privacyMode),
+              txs: maskCount(res.data.transactions, privacyMode),
+              stmts: maskCount(res.data.statements, privacyMode),
+              insts: maskCount(res.data.installments, privacyMode)
+            })
+          )
+        }
+      } else {
+        pushToast(
+          'success',
+          t(locale, 'settings.syncPushDone', {
+            cards: maskCount(res.data.cards, privacyMode),
+            txs: maskCount(res.data.transactions, privacyMode),
+            stmts: maskCount(res.data.statements, privacyMode),
+            insts: maskCount(res.data.installments, privacyMode)
+          })
+        )
+      }
+    } finally {
+      setOverwriteExecuting(false)
+    }
+  }
+
+  const handleConfirmStartLan = async () => {
+    if (!pendingLanMode || lanBusy || readOnly) return
+    const chosenMode = pendingLanMode
     setLanBusy(true)
     try {
-      const res = await getApi().startLanSession()
+      const res = await getApi().startLanSession({
+        mode: chosenMode,
+        confirmedOverwrite: true
+      })
+      setPendingLanMode(null)
       if (!res.ok) {
         pushToast('error', translateError(locale, res.code))
         return
@@ -250,7 +483,7 @@ export function SettingsView() {
   const handleExportBackup = async (e: FormEvent) => {
     e.preventDefault()
     if (backupBusy) return
-    if (exportPhrase.length < 6) {
+    if (exportPhrase.length < MIN_PASSPHRASE_LENGTH) {
       setBackupError(t(locale, 'settings.passphraseMin'))
       return
     }
@@ -273,8 +506,8 @@ export function SettingsView() {
       pushToast(
         'success',
         t(locale, 'settings.exportDone', {
-          fileName: res.data.fileName,
-          size: formatBytes(res.data.bytes)
+          fileName: maskText(res.data.fileName, privacyMode),
+          size: maskText(formatBytes(res.data.bytes), privacyMode)
         })
       )
     } finally {
@@ -307,7 +540,13 @@ export function SettingsView() {
       }
       setRestorePhrase('')
       await useAppStore.getState().init()
-      pushToast('success', t(locale, 'settings.restoreDone', { fileName: res.data.fileName }))
+      const currentPrivacy = useAppStore.getState().settings.privacyMode
+      pushToast(
+        'success',
+        t(locale, 'settings.restoreDone', {
+          fileName: maskText(res.data.fileName, currentPrivacy)
+        })
+      )
     } finally {
       setBackupBusy(false)
     }
@@ -485,6 +724,232 @@ export function SettingsView() {
       {/* TAB 1: SYNC */}
       {activeTab === 'sync' && (
         <div className="space-y-5">
+          {/* 1. Cloud Drive Folder Sync (Google Drive / OneDrive / iCloud Drive) */}
+          <section data-testid="cloud-sync-section" className="cs-surface rounded-xl p-5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <HardDrive className="h-4 w-4" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+                  <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    {t(locale, 'settings.cloudTitle')}
+                  </h2>
+                </div>
+                <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  {t(locale, 'settings.cloudDesc')}
+                </p>
+              </div>
+              <Badge tone={cloudStatus?.configured ? 'success' : 'neutral'}>
+                {t(
+                  locale,
+                  cloudStatus?.configured
+                    ? 'settings.webdavStatusConfigured'
+                    : 'settings.webdavStatusNotConfigured'
+                )}
+              </Badge>
+            </div>
+
+            {cloudStatus && !cloudStatus.secureStorageAvailable && (
+              <div
+                className="mt-3 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs"
+                style={{
+                  backgroundColor: 'var(--warning-soft)',
+                  borderColor: 'var(--warning-border)',
+                  color: 'var(--warning)'
+                }}
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{t(locale, 'settings.cloudSecureWarning')}</span>
+              </div>
+            )}
+
+            {/* Auto-detected cloud folders */}
+            <div className="mt-4">
+              <div className="mb-2 text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                {t(locale, 'settings.cloudDetectedTitle')}
+              </div>
+              {detectedCloudFolders.length === 0 ? (
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  {t(locale, 'settings.cloudDetectedNone')}
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {detectedCloudFolders.map((folder) => {
+                    const isSelected =
+                      cloudRootPath.trim().toLowerCase() === folder.rootPath.trim().toLowerCase()
+                    return (
+                      <div
+                        key={folder.rootPath}
+                        data-testid={`cloud-detected-${folder.provider}`}
+                        className="flex flex-col justify-between gap-2 rounded-lg border p-3 text-xs"
+                        style={{
+                          backgroundColor: isSelected ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                          borderColor: isSelected ? 'var(--accent-border)' : 'var(--border-subtle)'
+                        }}
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                              {t(locale, cloudProviderLabelKey(folder.provider))}
+                            </span>
+                            <Badge tone={folder.remoteExists ? 'gold' : 'neutral'}>
+                              {t(
+                                locale,
+                                folder.remoteExists
+                                  ? 'settings.cloudDetectedHasArchive'
+                                  : 'settings.cloudDetectedEmpty'
+                              )}
+                            </Badge>
+                          </div>
+                          <div
+                            className="truncate text-[11px]"
+                            style={{ color: 'var(--text-muted)' }}
+                            title={privacyMode ? undefined : folder.rootPath}
+                          >
+                            {maskText(folder.rootPath, privacyMode)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectDetectedCloudFolder(folder)}
+                          className={isSelected ? 'cs-btn-primary py-1 text-xs' : 'cs-btn-secondary py-1 text-xs'}
+                        >
+                          {t(locale, isSelected ? 'settings.cloudBoundBadge' : 'settings.cloudBindBtn')}
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            <form onSubmit={(e) => void handleSaveCloudFolder(e)} className="mt-4 space-y-3.5">
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    {t(locale, 'settings.cloudFolderPath')}
+                  </label>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <SensitiveInput
+                      kind="text"
+                      data-testid="cloud-folder-path"
+                      value={cloudRootPath}
+                      onChange={(e) => {
+                        setCloudRootPath(e.target.value)
+                        setCloudProvider('custom')
+                      }}
+                      placeholder={t(locale, 'settings.cloudFolderPathPlaceholder')}
+                      className="flex-1"
+                    />
+                    <button
+                      type="button"
+                      data-testid="cloud-pick-folder-btn"
+                      disabled={cloudBusy}
+                      onClick={() => void handlePickCloudFolder()}
+                      className="cs-btn-secondary shrink-0 text-xs"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t(locale, 'settings.cloudPickFolder')}</span>
+                    </button>
+                  </div>
+                  {cloudStatus?.syncFilePath && (
+                    <div className="mt-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {t(locale, 'settings.cloudSyncFileLabel')}:{' '}
+                      <span>{maskText(cloudStatus.syncFilePath, privacyMode)}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    {t(locale, 'settings.cloudPassphrase')}
+                  </label>
+                  <SensitiveInput
+                    kind="text"
+                    alwaysMasked
+                    data-testid="cloud-passphrase"
+                    value={cloudPassphrase}
+                    onChange={(e) => setCloudPassphrase(e.target.value)}
+                    placeholder={
+                      cloudStatus?.hasPassphrase
+                        ? t(locale, 'settings.cloudPassphraseKeep')
+                        : t(locale, 'settings.cloudPassphrasePlaceholder')
+                    }
+                  />
+                </div>
+              </div>
+
+              {cloudError && (
+                <div
+                  data-testid="form-error"
+                  role="alert"
+                  className="rounded-lg border px-3 py-2 text-xs font-medium"
+                  style={{
+                    backgroundColor: 'var(--danger-soft)',
+                    borderColor: 'var(--danger-border)',
+                    color: 'var(--danger)'
+                  }}
+                >
+                  {cloudError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  {t(locale, 'settings.webdavLastSync')}:{' '}
+                  <span className="tabular-nums">
+                    {cloudStatus?.lastSyncAt
+                      ? maskText(cloudStatus.lastSyncAt, privacyMode)
+                      : t(locale, 'settings.webdavNeverSynced')}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {cloudStatus?.configured && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={cloudBusy}
+                        onClick={() => void handleClearCloudFolder()}
+                        className="cs-btn-ghost text-xs"
+                      >
+                        {t(locale, 'settings.cloudClear')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cloud-push-btn"
+                        disabled={cloudBusy || readOnly}
+                        onClick={() => void handlePreviewCloudOverwrite('push_overwrite')}
+                        className="cs-btn-secondary text-xs"
+                      >
+                        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t(locale, 'settings.cloudPushOverwrite')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="cloud-pull-btn"
+                        disabled={cloudBusy || readOnly}
+                        onClick={() => void handlePreviewCloudOverwrite('pull_overwrite')}
+                        className="cs-btn-secondary text-xs"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t(locale, 'settings.cloudPullOverwrite')}</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="submit"
+                    data-testid="cloud-save-btn"
+                    disabled={cloudBusy}
+                    className="cs-btn-primary text-xs"
+                  >
+                    {t(locale, 'settings.cloudSave')}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </section>
+
+          {/* 2. WebDAV Direct Overwrite Sync */}
           <section className="cs-surface rounded-xl p-5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -525,51 +990,49 @@ export function SettingsView() {
                   <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                     {t(locale, 'settings.webdavUrl')}
                   </label>
-                  <input
-                    type="url"
+                  <SensitiveInput
+                    kind="text"
                     value={davUrl}
                     onChange={(e) => setDavUrl(e.target.value)}
                     placeholder={t(locale, 'settings.webdavUrlPlaceholder')}
-                    className="cs-input"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                     {t(locale, 'settings.webdavUsername')}
                   </label>
-                  <input
-                    type="text"
+                  <SensitiveInput
+                    kind="text"
                     value={davUser}
                     onChange={(e) => setDavUser(e.target.value)}
-                    className="cs-input"
                   />
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                     {t(locale, 'settings.webdavPassword')}
                   </label>
-                  <input
-                    type="password"
-                    autoComplete="off"
+                  <SensitiveInput
+                    kind="text"
+                    alwaysMasked
                     value={davPass}
                     onChange={(e) => setDavPass(e.target.value)}
                     placeholder={webdav?.hasPassword ? t(locale, 'settings.webdavPasswordKeep') : ''}
-                    className="cs-input"
                   />
                 </div>
                 <div className="sm:col-span-2">
                   <label className="mb-1 block text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
                     {t(locale, 'settings.webdavPassphrase')}
                   </label>
-                  <input
-                    type="password"
-                    autoComplete="off"
+                  <SensitiveInput
+                    kind="text"
+                    alwaysMasked
                     value={davPhrase}
                     onChange={(e) => setDavPhrase(e.target.value)}
                     placeholder={
-                      webdav?.hasPassphrase ? t(locale, 'settings.webdavPassphraseKeep') : ''
+                      webdav?.hasPassphrase
+                        ? t(locale, 'settings.webdavPassphraseKeep')
+                        : t(locale, 'settings.cloudPassphrasePlaceholder')
                     }
-                    className="cs-input"
                   />
                 </div>
               </div>
@@ -593,7 +1056,9 @@ export function SettingsView() {
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                   {t(locale, 'settings.webdavLastSync')}:{' '}
                   <span className="tabular-nums">
-                    {webdav?.lastSyncAt ?? t(locale, 'settings.webdavNeverSynced')}
+                    {webdav?.lastSyncAt
+                      ? maskText(webdav.lastSyncAt, privacyMode)
+                      : t(locale, 'settings.webdavNeverSynced')}
                   </span>
                 </div>
 
@@ -618,12 +1083,23 @@ export function SettingsView() {
                       </button>
                       <button
                         type="button"
-                        disabled={davBusy}
-                        onClick={() => void handleSyncWebdavNow()}
+                        data-testid="webdav-push-btn"
+                        disabled={davBusy || readOnly}
+                        onClick={() => void handlePreviewWebdavOverwrite('push_overwrite')}
                         className="cs-btn-secondary text-xs"
                       >
-                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{t(locale, 'settings.webdavSyncNow')}</span>
+                        <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t(locale, 'settings.webdavPushOverwrite')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="webdav-pull-btn"
+                        disabled={davBusy || readOnly}
+                        onClick={() => void handlePreviewWebdavOverwrite('pull_overwrite')}
+                        className="cs-btn-secondary text-xs"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t(locale, 'settings.webdavPullOverwrite')}</span>
                       </button>
                     </>
                   )}
@@ -635,6 +1111,7 @@ export function SettingsView() {
             </form>
           </section>
 
+          {/* 3. LAN Wi-Fi Direct Overwrite Sync */}
           <section className="cs-surface rounded-xl p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
@@ -659,30 +1136,76 @@ export function SettingsView() {
                   {t(locale, 'settings.lanStop')}
                 </button>
               ) : (
-                <button
-                  type="button"
-                  data-testid="lan-start-btn"
-                  disabled={lanBusy}
-                  onClick={() => void handleStartLan()}
-                  className="cs-btn-primary text-xs"
-                >
-                  {t(locale, 'settings.lanStart')}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="lan-start-btn"
+                    disabled={lanBusy || readOnly}
+                    onClick={() => setPendingLanMode('send_overwrite')}
+                    className="cs-btn-primary text-xs"
+                  >
+                    <ArrowUpFromLine className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t(locale, 'settings.lanStartSend')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="lan-start-receive-btn"
+                    disabled={lanBusy || readOnly}
+                    onClick={() => setPendingLanMode('receive_overwrite')}
+                    className="cs-btn-secondary text-xs"
+                  >
+                    <ArrowDownToLine className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t(locale, 'settings.lanStartReceive')}</span>
+                  </button>
+                </div>
               )}
             </div>
 
             {lanStatus.state === 'waiting' ? (
               <div className="mt-4 flex flex-col gap-5 sm:flex-row sm:items-center">
-                <div
-                  className="inline-flex shrink-0 items-center justify-center rounded-xl border p-3"
-                  style={{ backgroundColor: '#FFFFFF', borderColor: 'var(--border-default)' }}
-                >
-                  <QrMatrixSvg
-                    modules={lanStatus.session.qrModules}
-                    label={t(locale, 'settings.lanQrLabel')}
-                  />
-                </div>
+                {privacyMode ? (
+                  <div
+                    className="inline-flex shrink-0 items-center justify-center rounded-xl border p-3"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)'
+                    }}
+                  >
+                    <div
+                      data-testid="lan-qr-masked"
+                      className="flex flex-col items-center justify-center gap-2 text-center text-xs"
+                      style={{
+                        width: 168,
+                        height: 168,
+                        color: 'var(--text-muted)'
+                      }}
+                    >
+                      <EyeOff className="h-6 w-6" style={{ color: 'var(--accent)' }} aria-hidden="true" />
+                      <span>{t(locale, 'settings.lanQrHidden')}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className="inline-flex shrink-0 items-center justify-center rounded-xl border p-3"
+                    style={{ backgroundColor: '#FFFFFF', borderColor: 'var(--border-default)' }}
+                  >
+                    <QrMatrixSvg
+                      modules={lanStatus.session.qrModules}
+                      label={t(locale, 'settings.lanQrLabel')}
+                    />
+                  </div>
+                )}
                 <div className="space-y-3 text-xs">
+                  <div>
+                    <Badge tone={lanStatus.session.mode === 'receive_overwrite' ? 'warning' : 'gold'}>
+                      {t(
+                        locale,
+                        lanStatus.session.mode === 'receive_overwrite'
+                          ? 'settings.lanModeReceiveBadge'
+                          : 'settings.lanModeSendBadge'
+                      )}
+                    </Badge>
+                  </div>
                   <div>
                     <div style={{ color: 'var(--text-muted)' }}>{t(locale, 'settings.lanCodeLabel')}</div>
                     <div
@@ -690,7 +1213,7 @@ export function SettingsView() {
                       className="tabular-nums mt-1 text-2xl font-semibold tracking-[0.25em]"
                       style={{ color: 'var(--accent)' }}
                     >
-                      {lanStatus.session.code}
+                      {privacyMode ? '••••••' : lanStatus.session.code}
                     </div>
                   </div>
                   <div>
@@ -698,7 +1221,7 @@ export function SettingsView() {
                       {t(locale, 'settings.lanEndpointLabel')}
                     </div>
                     <div className="tabular-nums mt-0.5 font-medium" style={{ color: 'var(--text-primary)' }}>
-                      {lanStatus.session.host}:{lanStatus.session.port}
+                      {maskText(`${lanStatus.session.host}:${lanStatus.session.port}`, privacyMode)}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -718,8 +1241,8 @@ export function SettingsView() {
                     <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                     <span>
                       {t(locale, 'settings.lanCompleted', {
-                        cards: lanStatus.report.cards,
-                        txs: lanStatus.report.transactions
+                        cards: maskCount(lanStatus.report.cards, privacyMode),
+                        txs: maskCount(lanStatus.report.transactions, privacyMode)
                       })}
                     </span>
                   </div>
@@ -781,7 +1304,7 @@ export function SettingsView() {
                   className="cs-input"
                 />
               </div>
-              <button type="submit" disabled={backupBusy} className="cs-btn-primary text-xs">
+              <button type="submit" disabled={backupBusy || readOnly} className="cs-btn-primary text-xs">
                 <HardDriveDownload className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t(locale, 'settings.exportBtn')}</span>
               </button>
@@ -1367,6 +1890,197 @@ export function SettingsView() {
           )}
         </section>
       )}
+
+      {/* Direct Overwrite Confirmation Dialog for Cloud Drive Folder & WebDAV */}
+      <ConfirmDialog
+        open={Boolean(pendingOverwrite)}
+        title={
+          pendingOverwrite
+            ? t(
+                locale,
+                pendingOverwrite.direction === 'push_overwrite'
+                  ? 'settings.syncOverwriteConfirmTitlePush'
+                  : 'settings.syncOverwriteConfirmTitlePull'
+              )
+            : ''
+        }
+        confirmLabel={t(locale, 'settings.syncOverwriteConfirmBtn')}
+        confirmTestId="sync-overwrite-confirm"
+        danger
+        busy={overwriteExecuting}
+        confirmDisabled={
+          Boolean(
+            pendingOverwrite &&
+              pendingOverwrite.direction === 'pull_overwrite' &&
+              !pendingOverwrite.remoteExists
+          )
+        }
+        maxWidthClass="max-w-lg"
+        onCancel={() => {
+          if (!overwriteExecuting) setPendingOverwrite(null)
+        }}
+        onConfirm={() => void handleConfirmOverwrite()}
+      >
+        {pendingOverwrite && (
+          <div className="space-y-3 text-xs">
+            <div
+              className="flex items-start gap-2 rounded-lg border px-3 py-2.5 font-medium"
+              style={{
+                backgroundColor: 'var(--danger-soft)',
+                borderColor: 'var(--danger-border)',
+                color: 'var(--danger)'
+              }}
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t(locale, 'settings.syncOverwriteWarning')}</span>
+            </div>
+
+            <p className="leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+              {t(
+                locale,
+                pendingOverwrite.direction === 'push_overwrite'
+                  ? 'settings.syncOverwritePushNotice'
+                  : 'settings.syncOverwritePullNotice'
+              )}
+            </p>
+
+            <div
+              className="space-y-2 rounded-lg border p-3"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)'
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span style={{ color: 'var(--text-muted)' }}>
+                  {t(locale, 'settings.syncOverwriteTarget')}
+                </span>
+                <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {maskText(pendingOverwrite.targetLabel, privacyMode)}
+                </span>
+              </div>
+
+              <div className="border-t pt-2" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {t(locale, 'settings.syncOverwriteLocalLabel')}
+                </div>
+                <div className="tabular-nums mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  {t(locale, 'settings.syncOverwriteCounts', {
+                    cards: maskCount(pendingOverwrite.localCounts.cards, privacyMode),
+                    stmts: maskCount(pendingOverwrite.localCounts.statements, privacyMode),
+                    txs: maskCount(pendingOverwrite.localCounts.transactions, privacyMode),
+                    insts: maskCount(pendingOverwrite.localCounts.installments, privacyMode)
+                  })}
+                </div>
+              </div>
+
+              <div className="border-t pt-2" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {t(locale, 'settings.syncOverwriteRemoteLabel')}
+                </div>
+                {!pendingOverwrite.remoteExists ? (
+                  <div className="mt-0.5" style={{ color: 'var(--warning)' }}>
+                    {t(locale, 'settings.syncOverwriteRemoteMissing')}
+                  </div>
+                ) : pendingOverwrite.remoteCounts ? (
+                  <>
+                    <div className="tabular-nums mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                      {t(locale, 'settings.syncOverwriteCounts', {
+                        cards: maskCount(pendingOverwrite.remoteCounts.cards, privacyMode),
+                        stmts: maskCount(pendingOverwrite.remoteCounts.statements, privacyMode),
+                        txs: maskCount(pendingOverwrite.remoteCounts.transactions, privacyMode),
+                        insts: maskCount(pendingOverwrite.remoteCounts.installments, privacyMode)
+                      })}
+                    </div>
+                    {pendingOverwrite.remoteExportedAt && (
+                      <div className="tabular-nums mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {t(locale, 'settings.syncOverwriteRemoteTime', {
+                          time: maskText(pendingOverwrite.remoteExportedAt, privacyMode)
+                        })}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="mt-0.5" style={{ color: 'var(--warning)' }}>
+                    {t(locale, 'settings.syncOverwriteRemoteUnreadable')}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </ConfirmDialog>
+
+      {/* Direct Overwrite Confirmation Dialog for LAN Wi-Fi Direct */}
+      <ConfirmDialog
+        open={Boolean(pendingLanMode)}
+        title={
+          pendingLanMode
+            ? t(
+                locale,
+                pendingLanMode === 'receive_overwrite'
+                  ? 'settings.lanConfirmReceiveTitle'
+                  : 'settings.lanConfirmSendTitle'
+              )
+            : ''
+        }
+        confirmLabel={t(locale, 'settings.syncOverwriteConfirmBtn')}
+        confirmTestId="sync-overwrite-confirm"
+        danger
+        busy={lanBusy}
+        maxWidthClass="max-w-lg"
+        onCancel={() => {
+          if (!lanBusy) setPendingLanMode(null)
+        }}
+        onConfirm={() => void handleConfirmStartLan()}
+      >
+        {pendingLanMode && (
+          <div className="space-y-3 text-xs">
+            <div
+              className="flex items-start gap-2 rounded-lg border px-3 py-2.5 font-medium"
+              style={{
+                backgroundColor: 'var(--danger-soft)',
+                borderColor: 'var(--danger-border)',
+                color: 'var(--danger)'
+              }}
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t(locale, 'settings.syncOverwriteWarning')}</span>
+            </div>
+
+            <p className="leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+              {t(
+                locale,
+                pendingLanMode === 'receive_overwrite'
+                  ? 'settings.lanConfirmReceiveBody'
+                  : 'settings.lanConfirmSendBody'
+              )}
+            </p>
+
+            {snapshot && (
+              <div
+                className="rounded-lg border p-3"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)'
+                }}
+              >
+                <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {t(locale, 'settings.syncOverwriteLocalLabel')}
+                </div>
+                <div className="tabular-nums mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                  {t(locale, 'settings.syncOverwriteCounts', {
+                    cards: maskCount(snapshot.cards.length, privacyMode),
+                    stmts: maskCount(snapshot.statements.length, privacyMode),
+                    txs: maskCount(snapshot.totalTransactionCount, privacyMode),
+                    insts: maskCount(snapshot.installments.length, privacyMode)
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={restoreConfirmOpen}

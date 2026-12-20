@@ -1,4 +1,6 @@
 # ART Baseline Profile for CardStep Android startup and primary navigation paths.
+Lio/github/suirinx/cardstep/CardStepApplication;
+HSPLio/github/suirinx/cardstep/CardStepApplication;->**(**)**
 Lio/github/suirinx/cardstep/MainActivity;
 HSPLio/github/suirinx/cardstep/MainActivity;->**(**)**
 Lio/github/suirinx/cardstep/MainActivity$*;

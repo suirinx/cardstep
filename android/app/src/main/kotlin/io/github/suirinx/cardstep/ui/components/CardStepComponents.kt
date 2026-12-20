@@ -30,9 +30,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Fingerprint
-import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -228,7 +225,7 @@ fun FailClosedLockOverlay(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Lock,
+                    imageVector = CardStepIcons.Lock,
                     contentDescription = null,
                     tint = colors.accentText,
                     modifier = Modifier.size(34.dp),
@@ -338,7 +335,7 @@ fun FailClosedLockOverlay(
                     border = BorderStroke(1.dp, colors.accentBorder),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.accentText),
                 ) {
-                    Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Icon(CardStepIcons.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(if (isChinese) "使用生物识别解锁" else "Unlock with Biometrics")
                 }

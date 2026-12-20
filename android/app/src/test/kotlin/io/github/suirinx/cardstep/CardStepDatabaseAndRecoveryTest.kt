@@ -9,6 +9,7 @@ import io.github.suirinx.cardstep.data.model.CardStepSyncEnvelopeV1
 import io.github.suirinx.cardstep.data.model.CardTransaction
 import io.github.suirinx.cardstep.data.model.CreditCard
 import io.github.suirinx.cardstep.data.model.InstallmentPlan
+import io.github.suirinx.cardstep.data.model.ReminderDismissal
 import io.github.suirinx.cardstep.data.model.StatementStatus
 import io.github.suirinx.cardstep.data.model.TxType
 import io.github.suirinx.cardstep.data.repository.CardStepRepository
@@ -317,6 +318,155 @@ class CardStepDatabaseAndRecoveryTest {
             assertEquals(0, repo.snapshot.value.cards.size)
             assertEquals(0, repo.snapshot.value.transactions.size)
             assertTrue(repo.snapshot.value.dismissedKeys.contains(CardSyncMergeEngine.cardTombstoneKey("c-fk")))
+        } finally {
+            repo.close()
+        }
+    }
+
+    @Test
+    fun replaceAllFromEnvelope_fkRollbackAndBackups() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = CardStepRepository(context, dbName = "rep-fk.db")
+        assertEquals(VaultBootState.Healthy, repo.boot())
+        try {
+            // Verify SQLite memory pragmas configured on the primary connection in CardStepDbHelper
+            val helper = CardStepDbHelper(context, "pragma-check-test.db")
+            helper.use { h ->
+                val db = h.writableDatabase
+                db.beginTransaction()
+                try {
+                    val cacheSize = db.rawQuery("PRAGMA cache_size", null).use { c ->
+                        if (c.moveToFirst()) c.getInt(0) else 0
+                    }
+                    val tempStore = db.rawQuery("PRAGMA temp_store", null).use { c ->
+                        if (c.moveToFirst()) c.getInt(0) else 0
+                    }
+                    assertEquals(-4000, cacheSize)
+                    assertEquals(2, tempStore) // 2 == MEMORY
+                } finally {
+                    db.endTransaction()
+                }
+            }
+
+            // Initial local ledger
+            repo.upsertCard(
+                CreditCard(
+                    id = "orig-card",
+                    name = "Original Card",
+                    billingDay = 5,
+                    dueDay = 25,
+                    createdAt = ts,
+                    updatedAt = ts,
+                ),
+            )
+            repo.shrinkMemory()
+
+            // Full replacement with cards, statements, tx + reversal (even reversed order in list!), installments, dismissals
+            val validEnvelope = CardStepSyncEnvelopeV1(
+                deviceId = "desktop-master",
+                exportedAt = "2026-03-20T00:00:00.000Z",
+                cards = listOf(
+                    CreditCard(
+                        id = "new-card",
+                        name = "Replaced Master Card",
+                        billingDay = 10,
+                        dueDay = 28,
+                        createdAt = ts,
+                        updatedAt = ts,
+                    ),
+                ),
+                statements = listOf(
+                    CardStatement(
+                        id = "new-stmt",
+                        cardId = "new-card",
+                        cycleMonth = "2026-03",
+                        statementDate = "2026-03-10",
+                        dueDate = "2026-03-28",
+                        statementTotalMinor = 25_000L,
+                        createdAt = ts,
+                        updatedAt = ts,
+                    ),
+                ),
+                // Intentionally place reversal BEFORE original to test topological FK insertion
+                transactions = listOf(
+                    CardTransaction(
+                        id = "new-tx-rev",
+                        cardId = "new-card",
+                        txType = TxType.REFUND,
+                        txDate = "2026-03-12",
+                        amountMinor = 25_000L,
+                        reversesTxId = "new-tx-orig",
+                        statementId = "new-stmt",
+                        createdAt = ts,
+                        updatedAt = ts,
+                    ),
+                    CardTransaction(
+                        id = "new-tx-orig",
+                        cardId = "new-card",
+                        txType = TxType.SPEND,
+                        txDate = "2026-03-11",
+                        amountMinor = 25_000L,
+                        statementId = "new-stmt",
+                        createdAt = ts,
+                        updatedAt = ts,
+                    ),
+                ),
+                installments = listOf(
+                    InstallmentPlan(
+                        id = "new-inst",
+                        cardId = "new-card",
+                        title = "Chair 6m",
+                        totalPrincipalMinor = 60_000L,
+                        totalTerms = 6,
+                        monthlyPrincipalMinor = 10_000L,
+                        startMonth = "2026-03",
+                        createdAt = ts,
+                        updatedAt = ts,
+                    ),
+                ),
+                dismissals = listOf(ReminderDismissal("due:new-card:2026-03-28", ts)),
+            )
+
+            val replaced = repo.replaceAllFromEnvelope(validEnvelope)
+            assertEquals(listOf("new-card"), replaced.cards.map { it.id })
+            assertEquals(1, replaced.statements.size)
+            assertEquals(2, replaced.transactions.size)
+            assertEquals(1, replaced.installments.size)
+            assertEquals(1, replaced.dismissals.size)
+
+            // Fail-closed: broken FK (transaction referencing missing card) MUST roll back completely
+            val brokenFkEnvelope = CardStepSyncEnvelopeV1(
+                deviceId = "bad-peer",
+                exportedAt = "2026-03-21T00:00:00.000Z",
+                cards = emptyList(),
+                transactions = listOf(
+                    CardTransaction(
+                        id = "orphan-tx",
+                        cardId = "non-existent-card",
+                        txType = TxType.SPEND,
+                        txDate = "2026-03-21",
+                        amountMinor = 5_000L,
+                        createdAt = ts,
+                        updatedAt = ts,
+                    ),
+                ),
+            )
+            assertThrows(Exception::class.java) {
+                repo.replaceAllFromEnvelope(brokenFkEnvelope)
+            }
+            // Prior committed data must remain 100% intact after rollback!
+            assertEquals(listOf("new-card"), repo.reload().cards.map { it.id })
+            assertEquals(2, repo.snapshot.value.transactions.size)
+
+            // Automatic pre-overwrite backups retain strictly the last 5 verified SQLite files
+            repeat(7) {
+                val backup = repo.createPreOverwriteBackup(context)
+                assertTrue(backup.isFile)
+                assertTrue(backup.name.startsWith(CardStepRepository.PRE_OVERWRITE_PREFIX))
+                assertEquals(DbHealthCheckResult.Healthy, CardStepDbHelper.verifyCandidateDatabase(backup))
+            }
+            val retained = repo.listPreOverwriteBackups(context)
+            assertEquals(CardStepRepository.MAX_PRE_OVERWRITE_BACKUPS, retained.size)
         } finally {
             repo.close()
         }

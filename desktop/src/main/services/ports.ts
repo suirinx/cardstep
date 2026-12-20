@@ -12,11 +12,20 @@ export interface BackupDbPort {
   reopenAfterSwap(): void
 }
 
+export interface PreOverwriteBackupResult {
+  filePath: string
+  fileName: string
+}
+
+export type PreOverwriteBackupFn = () => PreOverwriteBackupResult
+
 export interface SyncDataPort {
   /** Stable per-install device id (lowercase UUID v4). */
   deviceId(): string
   /** Full current state as a sync envelope (exportedAt = now). */
   exportEnvelope(): CardStepSyncEnvelopeV1
-  /** Atomically replaces ALL domain rows with `envelope` inside one transaction (fail-closed). */
+  /** Atomically replaces ALL domain rows with `envelope` inside one FK-checked transaction. */
+  replaceAllFromEnvelope(envelope: CardStepSyncEnvelopeV1): void
+  /** Alias for `replaceAllFromEnvelope`. */
   applyEnvelope(envelope: CardStepSyncEnvelopeV1): void
 }

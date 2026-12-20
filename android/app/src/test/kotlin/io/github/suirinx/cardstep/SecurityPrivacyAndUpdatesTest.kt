@@ -1,27 +1,52 @@
 package io.github.suirinx.cardstep
 
+import android.content.ComponentCallbacks2
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.TextLayoutResult
 import io.github.suirinx.cardstep.data.model.CardStatement
 import io.github.suirinx.cardstep.data.model.CreditCard
 import io.github.suirinx.cardstep.data.model.LedgerSnapshot
+import io.github.suirinx.cardstep.data.repository.AppLocale
 import io.github.suirinx.cardstep.data.repository.AppThemeMode
+import io.github.suirinx.cardstep.data.repository.CardStepPreferences
+import io.github.suirinx.cardstep.data.repository.VaultBootState
 import io.github.suirinx.cardstep.domain.PrivacyFormatters
 import io.github.suirinx.cardstep.notifications.CardReminderEngine
 import io.github.suirinx.cardstep.security.DeviceLockManager
 import io.github.suirinx.cardstep.security.DeviceLockState
 import io.github.suirinx.cardstep.security.InMemoryPinEnvelopeStorage
 import io.github.suirinx.cardstep.security.PinUnlockResult
+import io.github.suirinx.cardstep.sync.SyncLedgerCounts
+import io.github.suirinx.cardstep.sync.SyncOverwriteDirection
+import io.github.suirinx.cardstep.sync.SyncOverwritePreview
+import io.github.suirinx.cardstep.sync.SyncPreviewFormatter
+import io.github.suirinx.cardstep.sync.SyncTransport
 import io.github.suirinx.cardstep.ui.components.FailClosedLockOverlay
 import io.github.suirinx.cardstep.ui.components.GuardedDialog
 import io.github.suirinx.cardstep.ui.components.LocalAppLocked
+import io.github.suirinx.cardstep.ui.screens.RecoveryScreen
+import io.github.suirinx.cardstep.ui.screens.SyncAndBackupScreen
+import io.github.suirinx.cardstep.ui.screens.SyncOverwriteConfirmDialog
 import io.github.suirinx.cardstep.ui.theme.CardStepTheme
 import io.github.suirinx.cardstep.update.CardReleaseUpdates
 import io.github.suirinx.cardstep.update.CardUpdateAsset
+import io.github.suirinx.cardstep.viewmodel.AsyncActionFeedback
+import io.github.suirinx.cardstep.viewmodel.CardStepUiState
+import io.github.suirinx.cardstep.viewmodel.SyncOverwriteUiState
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.security.MessageDigest
@@ -203,6 +228,205 @@ class SecurityPrivacyAndUpdatesTest {
                 assertFalse("Leaked memo in notification: $combined", combined.contains("Secret"))
             }
         }
+
+        // Verify Privacy Canary 8362517 NEVER leaks in Sync Overwrite preview formatting when masked
+        val canaryPreview = SyncOverwritePreview(
+            transport = SyncTransport.CLOUD_DRIVE,
+            direction = SyncOverwriteDirection.PULL_OVERWRITE,
+            targetLabel = "GoogleDrive-$canary/cardstep-sync-v1.enc",
+            localCounts = SyncLedgerCounts(cards = 8362517, statements = 83, transactions = 625, installments = 17),
+            remoteExists = true,
+            remoteCounts = SyncLedgerCounts(cards = 8362517, statements = 12, transactions = 34, installments = 56),
+            remoteExportedAt = "2026-08-36T25:17:00.000Z",
+            remoteDeviceId = "dev-$canary",
+        )
+        for (zh in listOf(true, false)) {
+            val formatted = SyncPreviewFormatter.formatConfirmation(canaryPreview, isChinese = zh, privacyMasked = true)
+            val allText = listOf(
+                formatted.title,
+                formatted.warningBanner,
+                formatted.directionLine,
+                formatted.targetLine,
+                formatted.localSummaryLine,
+                formatted.remoteSummaryLine,
+                formatted.confirmButtonLabel,
+            ).joinToString(" | ")
+            assertFalse("Leaked canary in sync confirmation copy: $allText", allText.contains(canary))
+            assertFalse("Leaked timestamp digits in masked sync copy: $allText", allText.contains("25:17"))
+        }
+    }
+
+    @Test
+    fun syncOverwriteConfirmDialog_masksCanary_showsWarning_andHonorsLocalAppLocked() {
+        val canary = "8362517"
+        val preview = SyncOverwritePreview(
+            transport = SyncTransport.CLOUD_DRIVE,
+            direction = SyncOverwriteDirection.PULL_OVERWRITE,
+            targetLabel = "OneDrive-$canary",
+            localCounts = SyncLedgerCounts(cards = 8362517, statements = 2, transactions = 9, installments = 1),
+            remoteExists = true,
+            remoteCounts = SyncLedgerCounts(cards = 3, statements = 4, transactions = 15, installments = 2),
+            remoteExportedAt = "2026-03-19T12:00:00.000Z",
+        )
+        var confirmed = false
+        composeRule.setContent {
+            CardStepTheme(themeMode = AppThemeMode.DARK) {
+                CompositionLocalProvider(LocalAppLocked provides false) {
+                    SyncOverwriteConfirmDialog(
+                        preview = preview,
+                        executing = false,
+                        isZh = true,
+                        privacyMasked = true,
+                        onCancel = {},
+                        onConfirm = { confirmed = true },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("dialog_sync_overwrite_confirm").assertIsDisplayed()
+        composeRule.onNodeWithText("每次同步将直接覆盖历史数据", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText(canary, substring = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("btn_confirm_sync_overwrite").performClick()
+        assertTrue(confirmed)
+    }
+
+    @Test
+    fun syncOverwriteConfirmDialog_suppressedWhenAppLocked() {
+        val preview = SyncOverwritePreview(
+            transport = SyncTransport.WEBDAV,
+            direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+            targetLabel = "dav.example.com",
+            localCounts = SyncLedgerCounts(cards = 2, statements = 1, transactions = 5, installments = 0),
+            remoteExists = false,
+        )
+        composeRule.setContent {
+            CardStepTheme(themeMode = AppThemeMode.LIGHT) {
+                CompositionLocalProvider(LocalAppLocked provides true) {
+                    SyncOverwriteConfirmDialog(
+                        preview = preview,
+                        executing = false,
+                        isZh = false,
+                        privacyMasked = false,
+                        onCancel = {},
+                        onConfirm = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("dialog_sync_overwrite_confirm").assertDoesNotExist()
+    }
+
+    @Test
+    fun application_onTrimMemoryRunsSafelyUnderPressure() {
+        val app = CardStepApplication()
+        app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+    }
+
+    @Test
+    fun syncScreen_masksAllSixPlaintextInputsUnderPrivacyMode_andShowsDesktopAndSubdirCopy() {
+        val canary = "8362517"
+        val uiState = CardStepUiState(
+            prefs = CardStepPreferences(
+                locale = AppLocale.ZH_CN,
+                privacyMasked = true,
+                webDavUrl = "https://dav.$canary.example/cardstep",
+                webDavUsername = "alice-$canary",
+            ),
+        )
+        composeRule.setContent {
+            CardStepTheme(themeMode = AppThemeMode.DARK) {
+                SyncAndBackupScreen(
+                    state = uiState,
+                    syncOverwriteState = SyncOverwriteUiState(),
+                    pendingPairingUri = "cardstep://pair?host=192.168.1.8&port=19455&code=836251&mode=send_overwrite",
+                    onConsumePairingUri = {},
+                    onBack = {},
+                    onBeforeExternalActivity = {},
+                    onSensitiveScreenChanged = {},
+                    onExportBackup = { _, _ -> },
+                    onRestoreBackup = { _, _ -> },
+                    onSaveCloudBinding = { _, _, _, _, _ -> },
+                    onSaveCloudPassphrase = {},
+                    onClearCloudBinding = {},
+                    onPreviewCloudOverwrite = { _, _ -> },
+                    onSaveWebDav = { _, _, _, _ -> },
+                    onClearWebDav = {},
+                    onPreviewWebDavOverwrite = {},
+                    onPreviewLanOverwrite = { _, _, _, _ -> },
+                    onConfirmOverwrite = {},
+                    onCancelOverwrite = {},
+                )
+            }
+        }
+
+        // A-2 & A-6 copy checks
+        composeRule.onAllNodesWithText("CardStepSync/cardstep-sync-v1.enc", substring = true)
+            .onFirst()
+            .assertIsDisplayed()
+        composeRule.onAllNodesWithText("Windows / macOS", substring = true)
+            .onFirst()
+            .assertIsDisplayed()
+
+        // Type a pairing URI containing canary into input_lan_uri so all 6 fields have non-empty values
+        composeRule.onNodeWithTag("screen_sync_backup").performScrollToNode(hasTestTag("input_lan_uri"))
+        composeRule.onNodeWithTag("input_lan_uri").performTextInput("cardstep://pair?host=192.168.1.8&port=19455&code=836251")
+
+        // A-1: Verify all 6 sync inputs are present and masked visually (PasswordVisualTransformation)
+        val syncInputTags = listOf(
+            "input_lan_uri",
+            "input_lan_host",
+            "input_lan_port",
+            "input_lan_code",
+            "input_webdav_url",
+            "input_webdav_user",
+        )
+        for (tag in syncInputTags) {
+            composeRule.onNodeWithTag("screen_sync_backup").performScrollToNode(hasTestTag(tag))
+            val node = composeRule.onNodeWithTag(tag).assertIsDisplayed().fetchSemanticsNode()
+            val editable = node.config.getOrElseNullable(SemanticsProperties.EditableText) { null }
+            assertNotNull("Expected editable text on $tag", editable)
+            val results = mutableListOf<TextLayoutResult>()
+            node.config[SemanticsActions.GetTextLayoutResult].action?.invoke(results)
+            assertTrue("Expected layout result on $tag", results.isNotEmpty())
+            val rendered = results.first().layoutInput.text.text
+            assertFalse("Leaked canary in $tag rendered text: $rendered", rendered.contains(canary))
+            assertFalse("Leaked LAN IP in $tag rendered text: $rendered", rendered.contains("192.168"))
+            assertFalse("Leaked LAN code in $tag rendered text: $rendered", rendered.contains("836251"))
+            assertTrue("Expected bullet masking in $tag but got: $rendered", rendered.isNotEmpty() && rendered.all { it == '\u2022' })
+        }
+    }
+
+    @Test
+    fun recoveryScreen_showsFeedbackSnackbarDisablesWhenBusyAndNotifiesSensitiveFlag() {
+        var cleared = false
+        val sensitiveEvents = mutableListOf<Boolean>()
+        composeRule.setContent {
+            CardStepTheme(themeMode = AppThemeMode.DARK) {
+                RecoveryScreen(
+                    corrupted = VaultBootState.CorruptedReadOnly("Integrity check failed", "/db/cardstep.db"),
+                    isZh = true,
+                    feedback = AsyncActionFeedback(
+                        busy = true,
+                        message = "恢复失败：口令错误或备份文件已损坏",
+                        isError = true,
+                    ),
+                    onClearFeedback = { cleared = true },
+                    onBeforeExternalActivity = {},
+                    onSensitiveScreenChanged = { sensitiveEvents += it },
+                    onRestoreBackup = { _, _ -> },
+                    onQuarantineAndReset = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("恢复失败：口令错误或备份文件已损坏").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_recovery_restore").assertIsNotEnabled()
+        composeRule.onNodeWithTag("btn_recovery_quarantine").assertIsNotEnabled()
+        assertTrue("Expected onSensitiveScreenChanged to be wired on RecoveryScreen", sensitiveEvents.isNotEmpty())
+        assertFalse("Expected sensitive=false when passphrase dialog is closed", sensitiveEvents.last())
+        // cleared becomes true once snackbar dismisses or timeout finishes; check snackbar rendered cleanly!
+        assertFalse(cleared)
     }
 
     @Test

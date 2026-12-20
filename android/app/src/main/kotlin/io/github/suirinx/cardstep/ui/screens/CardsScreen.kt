@@ -24,13 +24,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.CreditCard
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -63,6 +56,7 @@ import io.github.suirinx.cardstep.domain.CardTime
 import io.github.suirinx.cardstep.domain.Money
 import io.github.suirinx.cardstep.domain.PrivacyFormatters
 import io.github.suirinx.cardstep.ui.components.CARD_ACCENT_SWATCHES
+import io.github.suirinx.cardstep.ui.components.CardStepIcons
 import io.github.suirinx.cardstep.ui.components.EmptyPlaceholder
 import io.github.suirinx.cardstep.ui.components.GuardedDialog
 import io.github.suirinx.cardstep.ui.components.PrivacyAwareTextField
@@ -133,7 +127,7 @@ fun CardsScreen(
             if (displayedCards.isEmpty()) {
                 item(key = "empty_cards") {
                     EmptyPlaceholder(
-                        icon = Icons.Rounded.CreditCard,
+                        icon = CardStepIcons.CreditCard,
                         title = if (showArchived) {
                             if (isZh) "暂无已归档卡片" else "No archived cards"
                         } else {
@@ -192,14 +186,14 @@ fun CardsScreen(
                             }
                             IconButton(onClick = { editingCardId = card.id; editorVisible = true }) {
                                 Icon(
-                                    Icons.Rounded.Edit,
+                                    CardStepIcons.Edit,
                                     contentDescription = if (isZh) "编辑" else "Edit",
                                     tint = colors.inkSecondary,
                                 )
                             }
                             IconButton(onClick = { onArchiveCard(card.id, !card.isArchived) }) {
                                 Icon(
-                                    imageVector = if (card.isArchived) Icons.Rounded.Unarchive else Icons.Rounded.Archive,
+                                    imageVector = if (card.isArchived) CardStepIcons.Unarchive else CardStepIcons.Archive,
                                     contentDescription = if (card.isArchived) {
                                         if (isZh) "取消归档" else "Unarchive"
                                     } else {
@@ -210,7 +204,7 @@ fun CardsScreen(
                             }
                             IconButton(onClick = { confirmDeleteCardId = card.id }) {
                                 Icon(
-                                    Icons.Rounded.DeleteOutline,
+                                    CardStepIcons.DeleteOutline,
                                     contentDescription = if (isZh) "删除" else "Delete",
                                     tint = colors.danger,
                                 )
@@ -315,7 +309,7 @@ fun CardsScreen(
                 .padding(16.dp)
                 .testTag("fab_add_card"),
         ) {
-            Icon(Icons.Rounded.Add, contentDescription = if (isZh) "新增卡片" else "Add Card")
+            Icon(CardStepIcons.Add, contentDescription = if (isZh) "新增卡片" else "Add Card")
         }
     }
 

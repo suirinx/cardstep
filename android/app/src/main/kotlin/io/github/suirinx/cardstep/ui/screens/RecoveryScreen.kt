@@ -1,7 +1,6 @@
 package io.github.suirinx.cardstep.ui.screens
 
 import android.net.Uri
-import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -19,33 +18,41 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Restore
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import io.github.suirinx.cardstep.data.repository.VaultBootState
+import io.github.suirinx.cardstep.ui.components.CardStepIcons
 import io.github.suirinx.cardstep.ui.components.GuardedDialog
 import io.github.suirinx.cardstep.ui.components.SectionCard
 import io.github.suirinx.cardstep.ui.components.cardStepFieldColors
 import io.github.suirinx.cardstep.ui.theme.CardStepThemeTokens
+import io.github.suirinx.cardstep.viewmodel.AsyncActionFeedback
 import java.io.InputStream
 
 /**
@@ -56,15 +63,30 @@ import java.io.InputStream
 fun RecoveryScreen(
     corrupted: VaultBootState.CorruptedReadOnly,
     isZh: Boolean,
+    feedback: AsyncActionFeedback = AsyncActionFeedback(),
+    onClearFeedback: () -> Unit = {},
     onBeforeExternalActivity: () -> Unit,
+    onSensitiveScreenChanged: (Boolean) -> Unit = {},
     onRestoreBackup: (String, () -> InputStream?) -> Unit,
     onQuarantineAndReset: () -> Unit,
 ) {
     val colors = CardStepThemeTokens.colors
     val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
     var pendingUri by rememberSaveable { mutableStateOf<String?>(null) }
     var passphrase by rememberSaveable { mutableStateOf("") }
     var confirmReset by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(feedback.message) {
+        val msg = feedback.message ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        onClearFeedback()
+    }
+
+    DisposableEffect(pendingUri) {
+        onSensitiveScreenChanged(pendingUri != null)
+        onDispose { onSensitiveScreenChanged(false) }
+    }
 
     val openBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
@@ -72,15 +94,17 @@ fun RecoveryScreen(
         }
     }
 
-    Surface(
+    Scaffold(
         modifier = Modifier
             .fillMaxSize()
             .testTag("screen_recovery"),
-        color = colors.canvas,
-    ) {
+        containerColor = colors.canvas,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .padding(innerPadding)
                 .safeDrawingPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(24.dp),
@@ -88,7 +112,7 @@ fun RecoveryScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Icon(
-                imageVector = Icons.Rounded.WarningAmber,
+                imageVector = CardStepIcons.WarningAmber,
                 contentDescription = null,
                 tint = colors.danger,
                 modifier = Modifier.size(56.dp),
@@ -119,22 +143,36 @@ fun RecoveryScreen(
             }
             Spacer(Modifier.height(18.dp))
             Button(
+                enabled = !feedback.busy,
                 onClick = {
                     onBeforeExternalActivity()
                     openBackupLauncher.launch(arrayOf("*/*"))
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("btn_recovery_restore"),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
             ) {
-                Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                if (feedback.busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.onAccent,
+                    )
+                } else {
+                    Icon(CardStepIcons.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
                 Spacer(Modifier.width(8.dp))
                 Text(if (isZh) "从加密备份 (.csbackup) 恢复" else "Restore from .csbackup")
             }
             Spacer(Modifier.height(10.dp))
             OutlinedButton(
+                enabled = !feedback.busy,
                 onClick = { confirmReset = true },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("btn_recovery_quarantine"),
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.6f)),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.danger),
@@ -144,7 +182,7 @@ fun RecoveryScreen(
         }
     }
 
-    GuardedDialog(visible = pendingUri != null, onDismissRequest = { pendingUri = null; passphrase = "" }) {
+    GuardedDialog(visible = pendingUri != null, onDismissRequest = { if (!feedback.busy) { pendingUri = null; passphrase = "" } }) {
         Surface(
             modifier = Modifier.fillMaxWidth().padding(20.dp),
             shape = RoundedCornerShape(20.dp),
@@ -163,12 +201,12 @@ fun RecoveryScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    OutlinedButton(onClick = { pendingUri = null; passphrase = "" }) {
+                    OutlinedButton(enabled = !feedback.busy, onClick = { pendingUri = null; passphrase = "" }) {
                         Text(if (isZh) "取消" else "Cancel")
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        enabled = passphrase.isNotEmpty(),
+                        enabled = !feedback.busy && passphrase.isNotEmpty(),
                         onClick = {
                             val uri = pendingUri!!.toUri()
                             val p = passphrase
@@ -185,7 +223,7 @@ fun RecoveryScreen(
         }
     }
 
-    GuardedDialog(visible = confirmReset, onDismissRequest = { confirmReset = false }) {
+    GuardedDialog(visible = confirmReset, onDismissRequest = { if (!feedback.busy) confirmReset = false }) {
         Surface(
             modifier = Modifier.fillMaxWidth().padding(20.dp),
             shape = RoundedCornerShape(20.dp),
@@ -200,11 +238,15 @@ fun RecoveryScreen(
                     color = colors.inkSecondary,
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    OutlinedButton(onClick = { confirmReset = false }) { Text(if (isZh) "取消" else "Cancel") }
+                    OutlinedButton(enabled = !feedback.busy, onClick = { confirmReset = false }) { Text(if (isZh) "取消" else "Cancel") }
                     Spacer(Modifier.width(8.dp))
                     Button(
+                        enabled = !feedback.busy,
                         onClick = { confirmReset = false; onQuarantineAndReset() },
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.danger),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.danger,
+                            contentColor = if (colors.isDark) colors.onAccent else Color.White,
+                        ),
                     ) {
                         Text(if (isZh) "确认隔离并重建" else "Quarantine & Reset")
                     }

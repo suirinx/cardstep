@@ -1,8 +1,16 @@
-// Encrypted WebDAV sync client (docs/CARDSTEP_V1_CONTRACT.md §5).
-import { mergeEnvelopes, validateEnvelope } from '../../../shared/engine/syncMergeEngine'
-import type { CardStepSyncEnvelopeV1, SyncReport } from '../../../shared/types'
+// Encrypted WebDAV direct overwrite sync client (docs/CARDSTEP_V1_CONTRACT.md §5).
+// Uses two-step Preview + Confirmed Overwrite with automatic pre-overwrite backup on pull.
+import { validateEnvelope } from '../../../shared/engine/syncMergeEngine'
+import {
+  MIN_PASSPHRASE_LENGTH,
+  type CardStepSyncEnvelopeV1,
+  type SyncOverwriteDirection,
+  type SyncOverwritePreview,
+  type SyncReport
+} from '../../../shared/types'
 import { decryptSyncJson, encryptSyncJson, isServiceError, ServiceError } from '../crypto/envelopeCrypto'
-import type { SyncDataPort } from '../ports'
+import type { PreOverwriteBackupFn, SyncDataPort } from '../ports'
+import { countEnvelope, type SyncOverwriteTokenStore } from './overwriteGuard'
 import { validateWebdavUrl, type WebdavCredentials } from './syncCredentialStore'
 
 export const WEBDAV_SYNC_OBJECT = 'cardstep-sync-v1.enc'
@@ -54,12 +62,34 @@ async function requestWithRetry(
   init: RequestInit,
   opts: ReturnType<typeof resolveOptions>
 ): Promise<Response> {
+  const safeInit: RequestInit = { ...init, redirect: 'manual' }
   for (let attempt = 0; ; attempt += 1) {
     let res: Response
     try {
-      res = await opts.fetch(url, init)
+      res = await opts.fetch(url, safeInit)
     } catch (err) {
       throw new ServiceError('NETWORK_ERROR', 'WebDAV network request failed', { cause: err })
+    }
+
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      const location = res.headers.get('location')?.trim() ?? ''
+      if (location.length > 0) {
+        try {
+          const resolvedLoc = new URL(location, url)
+          if (resolvedLoc.protocol !== 'https:') {
+            throw new ServiceError(
+              'HTTPS_REQUIRED',
+              `WebDAV redirect downgraded to insecure protocol (${resolvedLoc.protocol})`
+            )
+          }
+        } catch (err) {
+          if (isServiceError(err)) throw err
+        }
+      }
+      throw new ServiceError(
+        'HTTPS_REQUIRED',
+        `WebDAV redirects are disallowed for security (HTTP ${res.status})`
+      )
     }
 
     if (res.status === 401 || res.status === 403) {
@@ -78,6 +108,24 @@ async function requestWithRetry(
     }
 
     return res
+  }
+}
+
+async function decodeRemoteResponse(
+  res: Response,
+  passphrase: string
+): Promise<CardStepSyncEnvelopeV1> {
+  const body = Buffer.from(await res.arrayBuffer())
+  const raw = await decryptSyncJson(body, passphrase)
+  try {
+    return validateEnvelope(raw)
+  } catch (err) {
+    if (isServiceError(err)) throw err
+    throw new ServiceError(
+      'INVALID_FILE',
+      err instanceof Error ? err.message : 'Remote sync envelope is invalid',
+      { cause: err }
+    )
   }
 }
 
@@ -126,89 +174,134 @@ export async function testWebdav(
 }
 
 /**
- * Pull-merge-push encrypted WebDAV sync:
- * GET (404 = empty remote) → decrypt CSSYNC01 → validateEnvelope → mergeEnvelopes →
- * port.applyEnvelope → encrypt CSSYNC01 → PUT with If-Match (re-pull+merge once on 412).
+ * Step 1 of two-step WebDAV direct overwrite sync:
+ * Fetches live remote status/counts and returns a preview with a one-time `previewToken`.
  */
-export async function syncWebdavNow(
+export async function previewWebdavOverwrite(
   port: SyncDataPort,
   creds: WebdavCredentials,
+  direction: SyncOverwriteDirection,
+  tokenStore: SyncOverwriteTokenStore,
   opts?: WebdavSyncOptions
-): Promise<SyncReport> {
+): Promise<SyncOverwritePreview> {
   const objUrl = buildWebdavObjectUrl(creds.url)
-  if (typeof creds.passphrase !== 'string' || creds.passphrase.length === 0) {
-    throw new ServiceError('VALIDATION_ERROR', 'Sync passphrase must not be empty')
+  if (typeof creds.passphrase !== 'string' || creds.passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new ServiceError(
+      'VALIDATION_ERROR',
+      `Sync passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`
+    )
   }
   const resolved = resolveOptions(opts)
   const authHeaders = buildAuthHeaders(creds)
 
-  for (let conflictAttempt = 0; conflictAttempt < 2; conflictAttempt += 1) {
-    const getRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
+  const localCounts = countEnvelope(port.exportEnvelope())
+  const getRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
 
-    let pulled = false
-    let etag: string | null = null
-    let remoteEnv: CardStepSyncEnvelopeV1 | null = null
+  let remoteExists = false
+  let remoteExportedAt: string | null = null
+  let remoteCounts: ReturnType<typeof countEnvelope> | null = null
 
-    if (getRes.status === 404) {
-      pulled = false
-    } else if (getRes.status === 200) {
-      const rawEtag = getRes.headers.get('etag')?.trim()
-      etag = rawEtag && rawEtag.length > 0 ? rawEtag : null
-      const body = Buffer.from(await getRes.arrayBuffer())
-      const raw = await decryptSyncJson(body, creds.passphrase)
-      try {
-        remoteEnv = validateEnvelope(raw)
-      } catch (err) {
-        if (isServiceError(err)) throw err
-        throw new ServiceError(
-          'INVALID_FILE',
-          err instanceof Error ? err.message : 'Remote sync envelope is invalid',
-          { cause: err }
-        )
+  if (getRes.status === 404) {
+    remoteExists = false
+  } else if (getRes.status === 200) {
+    remoteExists = true
+    try {
+      const remoteEnv = await decodeRemoteResponse(getRes, creds.passphrase)
+      remoteExportedAt = remoteEnv.exportedAt
+      remoteCounts = countEnvelope(remoteEnv)
+    } catch (err) {
+      if (direction === 'pull_overwrite') {
+        throw err
       }
-      pulled = true
-    } else {
-      throw new ServiceError('NETWORK_ERROR', `WebDAV GET failed with HTTP ${getRes.status}`)
     }
+  } else {
+    throw new ServiceError('NETWORK_ERROR', `WebDAV GET failed with HTTP ${getRes.status}`)
+  }
 
+  const parsed = new URL(objUrl)
+  const previewToken = tokenStore.issue({
+    transport: 'webdav',
+    direction,
+    targetKey: objUrl
+  })
+
+  return {
+    direction,
+    transport: 'webdav',
+    targetLabel: `WebDAV (${parsed.host})`,
+    localCounts,
+    remoteExists,
+    remoteExportedAt,
+    remoteCounts,
+    previewToken,
+    requiresConfirmation: true
+  }
+}
+
+/**
+ * Step 2 of two-step WebDAV direct overwrite sync:
+ * Fail-closed unless `confirmedOverwrite === true` and `previewToken` matches a valid one-time preview.
+ * - `push_overwrite`: encrypts local envelope as CSSYNC01 and overwrites `cardstep-sync-v1.enc` via PUT.
+ * - `pull_overwrite`: downloads, decrypts, validates, saves an automatic pre-overwrite local backup,
+ *   and runs atomic `replaceAllFromEnvelope`.
+ */
+export async function executeWebdavOverwrite(
+  port: SyncDataPort,
+  creds: WebdavCredentials,
+  params: {
+    direction: SyncOverwriteDirection
+    previewToken: string
+    confirmedOverwrite: boolean
+  },
+  tokenStore: SyncOverwriteTokenStore,
+  createBackup: PreOverwriteBackupFn,
+  opts?: WebdavSyncOptions
+): Promise<SyncReport> {
+  const objUrl = buildWebdavObjectUrl(creds.url)
+  if (typeof creds.passphrase !== 'string' || creds.passphrase.length < MIN_PASSPHRASE_LENGTH) {
+    throw new ServiceError(
+      'VALIDATION_ERROR',
+      `Sync passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`
+    )
+  }
+
+  tokenStore.consume({
+    transport: 'webdav',
+    direction: params.direction,
+    targetKey: objUrl,
+    previewToken: params.previewToken,
+    confirmedOverwrite: params.confirmedOverwrite
+  })
+
+  const resolved = resolveOptions(opts)
+  const authHeaders = buildAuthHeaders(creds)
+
+  if (params.direction === 'push_overwrite') {
     const local = port.exportEnvelope()
-    const exportedAt = resolved.now().toISOString()
-    let merged: CardStepSyncEnvelopeV1
-    if (remoteEnv) {
-      merged = mergeEnvelopes(local, remoteEnv, { deviceId: port.deviceId(), exportedAt })
-      port.applyEnvelope(merged)
-    } else {
-      merged = mergeEnvelopes(local, local, { deviceId: port.deviceId(), exportedAt })
-    }
-
-    const encrypted = await encryptSyncJson(merged, creds.passphrase)
-    const putHeaders: Record<string, string> = {
-      ...authHeaders,
-      'Content-Type': 'application/octet-stream'
-    }
-    if (etag) {
-      putHeaders['If-Match'] = etag
-    }
-
+    const encrypted = await encryptSyncJson(local, creds.passphrase)
     const putRes = await requestWithRetry(
       objUrl,
-      { method: 'PUT', headers: putHeaders, body: new Uint8Array(encrypted) },
+      {
+        method: 'PUT',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/octet-stream'
+        },
+        body: new Uint8Array(encrypted)
+      },
       resolved
     )
 
-    if (putRes.status === 412) {
-      if (conflictAttempt === 0) continue
-      throw new ServiceError('REMOTE_BUSY', 'WebDAV remote changed concurrently (HTTP 412)')
-    }
-
     if (putRes.status === 200 || putRes.status === 201 || putRes.status === 204) {
       return {
-        pulled,
+        pulled: false,
         pushed: true,
-        cards: merged.cards.length,
-        transactions: merged.transactions.length,
-        statements: merged.statements.length,
-        installments: merged.installments.length,
+        direction: 'push_overwrite',
+        cards: local.cards.length,
+        transactions: local.transactions.length,
+        statements: local.statements.length,
+        installments: local.installments.length,
+        backupFileName: null,
         finishedAt: resolved.now().toISOString()
       }
     }
@@ -216,7 +309,30 @@ export async function syncWebdavNow(
     throw new ServiceError('NETWORK_ERROR', `WebDAV PUT failed with HTTP ${putRes.status}`)
   }
 
-  throw new ServiceError('REMOTE_BUSY', 'WebDAV sync exceeded conflict retries')
+  // pull_overwrite
+  const getRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
+  if (getRes.status === 404) {
+    throw new ServiceError('NOT_FOUND', 'Remote WebDAV sync file does not exist')
+  }
+  if (getRes.status !== 200) {
+    throw new ServiceError('NETWORK_ERROR', `WebDAV GET failed with HTTP ${getRes.status}`)
+  }
+
+  const remoteEnv = await decodeRemoteResponse(getRes, creds.passphrase)
+  const backup = createBackup()
+  port.replaceAllFromEnvelope(remoteEnv)
+
+  return {
+    pulled: true,
+    pushed: false,
+    direction: 'pull_overwrite',
+    cards: remoteEnv.cards.length,
+    transactions: remoteEnv.transactions.length,
+    statements: remoteEnv.statements.length,
+    installments: remoteEnv.installments.length,
+    backupFileName: backup.fileName,
+    finishedAt: resolved.now().toISOString()
+  }
 }
 
-export { testWebdav as test, syncWebdavNow as syncNow }
+export { testWebdav as test }

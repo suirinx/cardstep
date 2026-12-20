@@ -20,12 +20,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Payments
-import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
-import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -60,6 +54,7 @@ import io.github.suirinx.cardstep.domain.CardLedgerEngine
 import io.github.suirinx.cardstep.domain.CardTime
 import io.github.suirinx.cardstep.domain.Money
 import io.github.suirinx.cardstep.domain.PrivacyFormatters
+import io.github.suirinx.cardstep.ui.components.CardStepIcons
 import io.github.suirinx.cardstep.ui.components.EmptyPlaceholder
 import io.github.suirinx.cardstep.ui.components.GuardedDialog
 import io.github.suirinx.cardstep.ui.components.PrivacyAwareTextField
@@ -183,7 +178,7 @@ fun LedgerScreen(
                     if (filteredTx.isEmpty()) {
                         item(key = "empty_tx") {
                             EmptyPlaceholder(
-                                icon = Icons.AutoMirrored.Rounded.ReceiptLong,
+                                icon = CardStepIcons.ReceiptLong,
                                 title = if (isZh) "暂无流水记录" else "No transactions yet",
                                 subtitle = if (isZh) "记录刷卡消费、退款或还款后，将自动计算已用额度与年费达标进度。" else "Record spends, refunds, or repayments to track balances and fee waiver progress.",
                                 actionLabel = if (state.snapshot.activeCards.isNotEmpty()) {
@@ -268,7 +263,7 @@ fun LedgerScreen(
                                                 onClick = { onReverseTransaction(tx.id) },
                                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                             ) {
-                                                Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Icon(CardStepIcons.Undo, contentDescription = null, modifier = Modifier.size(15.dp))
                                                 Spacer(Modifier.width(4.dp))
                                                 Text(if (isZh) "冲正" else "Reverse", style = MaterialTheme.typography.labelSmall)
                                             }
@@ -288,7 +283,7 @@ fun LedgerScreen(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
                         ) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(CardStepIcons.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(if (isZh) "录入本期账单" else "Record Statement")
                         }
@@ -296,7 +291,7 @@ fun LedgerScreen(
                     if (filteredStatements.isEmpty()) {
                         item(key = "empty_stmt") {
                             EmptyPlaceholder(
-                                icon = Icons.Rounded.Payments,
+                                icon = CardStepIcons.Payments,
                                 title = if (isZh) "暂无账单快照" else "No statements recorded",
                                 subtitle = if (isZh) "录入出账金额后，可一键记录还款并启用超额还款防呆保护。" else "Record closed statements to track repayments with overpayment protection.",
                             )
@@ -361,7 +356,7 @@ fun LedgerScreen(
                                 ) {
                                     IconButton(onClick = { onDeleteStatement(stmt.id) }) {
                                         Icon(
-                                            Icons.Rounded.DeleteOutline,
+                                            CardStepIcons.DeleteOutline,
                                             contentDescription = if (isZh) "删除账单" else "Delete statement",
                                             tint = colors.danger,
                                         )
@@ -395,7 +390,7 @@ fun LedgerScreen(
                     if (monthly.isEmpty()) {
                         item(key = "empty_monthly") {
                             EmptyPlaceholder(
-                                icon = Icons.AutoMirrored.Rounded.ReceiptLong,
+                                icon = CardStepIcons.ReceiptLong,
                                 title = if (isZh) "暂无月度统计" else "No monthly data yet",
                                 subtitle = if (isZh) "记录消费或退款流水后，这里将按月汇总消费笔数与金额。" else "Monthly spend and refund summaries appear once you record transactions.",
                             )
@@ -463,7 +458,7 @@ fun LedgerScreen(
                     .padding(16.dp)
                     .testTag("fab_record_ledger"),
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = if (isZh) "记账" else "Record")
+                Icon(CardStepIcons.Add, contentDescription = if (isZh) "记账" else "Record")
             }
         }
     }

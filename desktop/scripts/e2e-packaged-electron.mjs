@@ -291,20 +291,73 @@ async function runLocaleJourney({ outDir, timeoutMs, locale, screenshotDir, verb
     await win.keyboard.press('Escape')
     await win.locator('[data-testid="card-form"]').waitFor({ state: 'hidden', timeout: timeoutMs })
 
+    // Verify Settings Cloud Drive Sync inputs mask cleanly in privacy mode (zero canary 8362517 leak)
+    await navTo(win, 'settings', timeoutMs)
+    await win.locator('[data-testid="settings-tab-sync"]').click()
+    await win.locator('[data-testid="cloud-sync-section"]').waitFor({ state: 'visible', timeout: timeoutMs })
+    const cloudPathType = await win.locator('[data-testid="cloud-folder-path"]').getAttribute('type')
+    const cloudPassType = await win.locator('[data-testid="cloud-passphrase"]').getAttribute('type')
+    assertCondition(
+      cloudPathType === 'password',
+      `Expected cloud-folder-path type="password" in privacy mode, got ${cloudPathType}`
+    )
+    assertCondition(
+      cloudPassType === 'password',
+      `Expected cloud-passphrase type="password" in privacy mode, got ${cloudPassType}`
+    )
+
+    // Verify LAN Direct Overwrite confirmation modal masks counts under privacy mode
+    await win.locator('[data-testid="lan-start-btn"]').click()
+    await win.locator('[data-testid="sync-overwrite-confirm"]').waitFor({ state: 'visible', timeout: timeoutMs })
+    const modalText = await win.locator('[role="dialog"]').innerText()
+    assertCondition(
+      !modalText.replace(/[,\.\s]/g, '').includes(CANARY),
+      `Privacy canary ${CANARY} leaked in overwrite confirmation modal (${locale})!`
+    )
+    await win.keyboard.press('Escape')
+    await win.locator('[data-testid="sync-overwrite-confirm"]').waitFor({ state: 'hidden', timeout: timeoutMs })
+
     // Turn Privacy Mode OFF
     await win.locator('[data-testid="privacy-toggle"]').click()
     await win.locator('[data-testid="privacy-active"]').waitFor({ state: 'hidden', timeout: timeoutMs })
 
-    // 7. Settings: LAN QR Sync, PIN Lock/Unlock, Theme & Locale round-trip
-    log('Testing Settings (LAN Sync, PIN Lock/Unlock, About)...')
+    // 7. Settings: Cloud Drive Sync UI, LAN Direct Overwrite Confirmation + QR Sync, PIN Lock/Unlock, About
+    log('Testing Settings (Cloud Drive Sync, LAN Direct Overwrite + QR, PIN Lock/Unlock, About)...')
     await navTo(win, 'settings', timeoutMs)
     await win.locator('[data-testid="settings-tab-sync"]').click()
+    await win.locator('[data-testid="cloud-sync-section"]').waitFor({ state: 'visible', timeout: timeoutMs })
+    await win.locator('[data-testid="cloud-pick-folder-btn"]').waitFor({ state: 'visible', timeout: timeoutMs })
+    await win.locator('[data-testid="cloud-passphrase"]').waitFor({ state: 'visible', timeout: timeoutMs })
+    const cloudPassTypeOff = await win.locator('[data-testid="cloud-passphrase"]').getAttribute('type')
+    assertCondition(
+      cloudPassTypeOff === 'password',
+      `Expected cloud-passphrase to remain always masked (type="password"), got ${cloudPassTypeOff}`
+    )
+
+    // LAN Direct Overwrite requires explicit modal confirmation before generating QR & 6-digit code
     await win.locator('[data-testid="lan-start-btn"]').click()
+    await win.locator('[data-testid="sync-overwrite-confirm"]').waitFor({ state: 'visible', timeout: timeoutMs })
+    await win.locator('[data-testid="sync-overwrite-confirm"]').click()
     await win.locator('[data-testid="lan-code"]').waitFor({ state: 'visible', timeout: timeoutMs })
     await win.locator('[data-testid="lan-qr"]').waitFor({ state: 'visible', timeout: timeoutMs })
     const lanCode = (await win.locator('[data-testid="lan-code"]').innerText()).replace(/\s+/g, '')
     assertCondition(/^\d{6}$/.test(lanCode), `Expected 6-digit LAN code, got '${lanCode}'`)
     await shot('03-settings-lan-sync')
+
+    // D-1 regression check: toggling Privacy Mode ON while LAN session is active MUST unmount <QrMatrixSvg> completely
+    await win.locator('[data-testid="privacy-toggle"]').click()
+    await win.locator('[data-testid="lan-qr-masked"]').waitFor({ state: 'visible', timeout: timeoutMs })
+    assertCondition(
+      (await win.locator('[data-testid="lan-qr"]').count()) === 0,
+      `Expected lan-qr SVG to be unmounted in privacy mode (${locale})`
+    )
+    const maskedLanCode = await win.locator('[data-testid="lan-code"]').innerText()
+    assertCondition(
+      !maskedLanCode.includes(lanCode),
+      `Expected lan-code to be masked in privacy mode (${locale})`
+    )
+    await win.locator('[data-testid="privacy-toggle"]').click()
+    await win.locator('[data-testid="lan-qr"]').waitFor({ state: 'visible', timeout: timeoutMs })
 
     await win.locator('[data-testid="settings-tab-security"]').click()
     await win.locator('[data-testid="pin-setup-btn"]').click()

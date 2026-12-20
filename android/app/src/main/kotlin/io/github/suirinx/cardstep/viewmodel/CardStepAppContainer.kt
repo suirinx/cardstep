@@ -5,6 +5,7 @@ import io.github.suirinx.cardstep.data.repository.CardStepRepository
 import io.github.suirinx.cardstep.data.repository.PreferencesRepository
 import io.github.suirinx.cardstep.security.DeviceLockManager
 import io.github.suirinx.cardstep.sync.CardSyncClient
+import io.github.suirinx.cardstep.update.CardReleaseUpdates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,9 +68,18 @@ class CardStepAppContainer(
         return current
     }
 
+    /** Releases SQLite page caches and idle HTTP connection pools under memory pressure. */
+    fun trimMemory() {
+        repository.shrinkMemory()
+        syncClient.trimMemory()
+        CardReleaseUpdates.trimMemory()
+    }
+
     companion object {
         @Volatile
         private var instance: CardStepAppContainer? = null
+
+        fun getInstanceOrNull(): CardStepAppContainer? = instance
 
         fun getInstance(context: Context): CardStepAppContainer {
             return instance ?: synchronized(this) {

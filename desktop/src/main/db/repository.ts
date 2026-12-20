@@ -999,16 +999,27 @@ export class CardStepRepository implements SyncDataPort {
     }
   }
 
-  applyEnvelope(envelope: CardStepSyncEnvelopeV1): void {
+  /**
+   * Atomically replaces ALL domain tables from `envelope` inside a single SQLite write
+   * transaction with `PRAGMA foreign_keys = ON`, deleting children before parents,
+   * re-inserting parents before children, and verifying `PRAGMA foreign_key_check` is empty.
+   * Leaves `app_meta` (deviceId & local settings) untouched.
+   */
+  replaceAllFromEnvelope(envelope: CardStepSyncEnvelopeV1): void {
+    this.engine.assertWritable()
+    const liveDb = this.engine.handle()
+    liveDb.exec('PRAGMA foreign_keys = ON;')
+
     this.engine.withWriteTransaction((db: DatabaseSync) => {
-      // Clear domain tables cleanly (leave app_meta untouched)
+      // Delete child tables first (clearing self-referencing reversal FKs first)
       db.exec('UPDATE card_transactions SET reverses_tx_id = NULL;')
       db.exec('DELETE FROM card_transactions;')
       db.exec('DELETE FROM card_statements;')
       db.exec('DELETE FROM installment_plans;')
-      db.exec('DELETE FROM credit_cards;')
       db.exec('DELETE FROM reminder_dismissals;')
+      db.exec('DELETE FROM credit_cards;')
 
+      // Re-insert parent tables first: credit_cards -> card_statements -> card_transactions -> installment_plans -> reminder_dismissals
       const insertCard = db.prepare(
         `INSERT INTO credit_cards (
           id, name, issuer, last4, currency, credit_limit_minor,
@@ -1127,6 +1138,15 @@ export class CardStepRepository implements SyncDataPort {
       for (const d of envelope.dismissals) {
         insertDismissal.run(d.dedupe_key, d.dismissed_at)
       }
+
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
+      if (fkViolations.length > 0) {
+        throw new AppError('INVALID_FILE', 'Sync envelope failed PRAGMA foreign_key_check')
+      }
     })
+  }
+
+  applyEnvelope(envelope: CardStepSyncEnvelopeV1): void {
+    this.replaceAllFromEnvelope(envelope)
   }
 }

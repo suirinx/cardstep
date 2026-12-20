@@ -588,6 +588,7 @@ export function buildDashboardSnapshot(input: SnapshotInput): DashboardSnapshot 
     cards: cardViews,
     statements: statementViews,
     installments: installmentViews,
+    totalTransactionCount: transactions.length,
     totals,
     gracePicks,
     dueAlerts,

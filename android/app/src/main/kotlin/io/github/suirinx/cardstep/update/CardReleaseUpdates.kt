@@ -51,7 +51,7 @@ object CardReleaseUpdates {
         "objects.githubusercontent.com",
     )
 
-    private val client by lazy {
+    private val clientDelegate = lazy {
         OkHttpClient.Builder()
             .followRedirects(false)
             .followSslRedirects(false)
@@ -59,6 +59,14 @@ object CardReleaseUpdates {
             .readTimeout(25, TimeUnit.SECONDS)
             .callTimeout(5, TimeUnit.MINUTES)
             .build()
+    }
+    private val client: OkHttpClient get() = clientDelegate.value
+
+    /** Evicts idle connections if the update client was previously initialized. */
+    fun trimMemory() {
+        if (clientDelegate.isInitialized()) {
+            runCatching { clientDelegate.value.connectionPool.evictAll() }
+        }
     }
 
     private fun defaultSupportedAbis(): List<String> =

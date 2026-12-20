@@ -3,6 +3,7 @@ import { z } from 'zod'
 import {
   ANNUAL_FEE_MODES,
   CURRENCIES,
+  MIN_PASSPHRASE_LENGTH,
   REPAY_MODES,
   TX_TYPES
 } from '../../shared/types'
@@ -128,9 +129,34 @@ export const passphraseSchema = z.object({
   passphrase: z.string().min(1).max(256)
 })
 
+export const exportPassphraseSchema = z.object({
+  passphrase: z.string().min(MIN_PASSPHRASE_LENGTH).max(256)
+})
+
 export const webdavConfigSchema = z.object({
   url: z.string().trim().min(1).max(512),
   username: z.string().max(200),
   password: z.string().max(512).optional(),
-  passphrase: z.string().max(256).optional()
+  passphrase: z.string().min(MIN_PASSPHRASE_LENGTH).max(256).optional()
+})
+
+export const cloudFolderConfigSchema = z.object({
+  provider: z.enum(['google_drive', 'onedrive', 'icloud_drive', 'custom']),
+  rootPath: z.string().trim().min(1).max(1024),
+  passphrase: z.string().min(MIN_PASSPHRASE_LENGTH).max(256).optional()
+})
+
+export const syncOverwriteDirectionSchema = z.object({
+  direction: z.enum(['push_overwrite', 'pull_overwrite'])
+})
+
+export const syncOverwriteExecuteSchema = z.object({
+  direction: z.enum(['push_overwrite', 'pull_overwrite']),
+  previewToken: z.string().max(256).optional(),
+  confirmedOverwrite: z.boolean().optional()
+})
+
+export const startLanSessionSchema = z.object({
+  mode: z.enum(['send_overwrite', 'receive_overwrite']).default('send_overwrite'),
+  confirmedOverwrite: z.boolean().optional()
 })
