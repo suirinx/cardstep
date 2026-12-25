@@ -14,10 +14,12 @@ import io.github.suirinx.cardstep.domain.PrivacyFormatters
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.Json
 import okhttp3.Credentials
@@ -91,6 +93,7 @@ data class SyncOverwritePreview(
     val remoteExportedAt: String? = null,
     val remoteDeviceId: String? = null,
     val remoteEtag: String? = null,
+    val remoteContentSha256: String? = null,
     val lanTarget: LanPairingTarget? = null,
 )
 
@@ -175,6 +178,10 @@ class SafCloudSyncFileStore(
                     tmp.copyTo(file, overwrite = true)
                     tmp.delete()
                 }
+                val verified = file.readBytes()
+                if (verified.size != bytes.size || !verified.contentEquals(bytes)) {
+                    throw CardSyncException("SAF_WRITE_FAILED", "Post-write verification failed on local sync file")
+                }
             } finally {
                 if (tmp.exists()) tmp.delete()
             }
@@ -187,9 +194,21 @@ class SafCloudSyncFileStore(
             try {
                 context.contentResolver.openOutputStream(docUri, "wt")
             } catch (_: IllegalArgumentException) {
-                context.contentResolver.openOutputStream(docUri)
+                try {
+                    context.contentResolver.openOutputStream(docUri, "rwt")
+                } catch (_: IllegalArgumentException) {
+                    context.contentResolver.openOutputStream(docUri)
+                } catch (_: UnsupportedOperationException) {
+                    context.contentResolver.openOutputStream(docUri)
+                }
             } catch (_: UnsupportedOperationException) {
-                context.contentResolver.openOutputStream(docUri)
+                try {
+                    context.contentResolver.openOutputStream(docUri, "rwt")
+                } catch (_: IllegalArgumentException) {
+                    context.contentResolver.openOutputStream(docUri)
+                } catch (_: UnsupportedOperationException) {
+                    context.contentResolver.openOutputStream(docUri)
+                }
             }
         } catch (e: SecurityException) {
             throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud write permission denied; please re-bind", e)
@@ -199,11 +218,44 @@ class SafCloudSyncFileStore(
 
         try {
             output.use { out ->
+                if (out is FileOutputStream) {
+                    runCatching { out.channel.truncate(0L) }
+                }
                 out.write(bytes)
                 out.flush()
+                if (out is FileOutputStream) {
+                    runCatching {
+                        out.channel.truncate(bytes.size.toLong())
+                        out.fd.sync()
+                    }
+                }
             }
         } catch (e: IOException) {
             throw CardSyncException("SAF_WRITE_FAILED", "Failed writing cloud sync file", e)
+        }
+
+        // Post-write verification: catch non-truncating SAF providers that leave trailing old bytes
+        // which would otherwise corrupt the trailing 16-byte AES-GCM authentication tag.
+        val verifyStream = try {
+            context.contentResolver.openInputStream(docUri)
+        } catch (e: SecurityException) {
+            throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud read permission denied during write verification", e)
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_WRITE_FAILED", "Unable to verify cloud sync file after write", e)
+        } ?: throw CardSyncException("SAF_WRITE_FAILED", "Cloud provider returned null stream during write verification")
+
+        val writtenBytes = try {
+            verifyStream.use { readBoundedBytes(it) }
+        } catch (e: CardSyncException) {
+            throw e
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_WRITE_FAILED", "Failed reading back cloud sync file after write", e)
+        }
+        if (writtenBytes.size != bytes.size || !writtenBytes.contentEquals(bytes)) {
+            throw CardSyncException(
+                "SAF_WRITE_FAILED",
+                "Cloud sync file post-write verification failed (expected ${bytes.size} bytes, got ${writtenBytes.size} bytes)",
+            )
         }
     }
 
@@ -357,8 +409,8 @@ class SafCloudSyncFileStore(
             }
         } catch (e: SecurityException) {
             throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud folder permission expired; please re-bind", e)
-        } catch (_: Exception) {
-            null
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_READ_FAILED", "Unable to query cloud folder contents", e)
         }
     }
 
@@ -561,6 +613,8 @@ object SyncErrorFormatter {
                     "Sync passphrase must be at least ${CardBackupCrypto.MIN_PASSPHRASE_LENGTH} characters"
             code == "REMOTE_NOT_FOUND" ->
                 "未找到加密同步文件 cardstep-sync-v1.enc" to "Encrypted sync file cardstep-sync-v1.enc was not found"
+            code == "REMOTE_CONFLICT" ->
+                "远端同步文件在预览后发生变化，请重新预览确认后再覆盖" to "Remote sync file changed after preview; preview again before overwriting"
             code == "DECRYPT_FAILED" ->
                 "同步口令不正确或加密文件已损坏" to "Wrong sync passphrase or corrupted encrypted file"
             code == "BAD_ENVELOPE" ->
@@ -679,6 +733,7 @@ class CardSyncClient(
                 remoteExists = false,
             )
         }
+        val remoteSha256 = sha256Hex(remoteBytes)
         val remoteEnvelope = try {
             decryptAndValidateEnvelope(remoteBytes, syncPassphrase)
         } catch (e: CardSyncException) {
@@ -690,6 +745,7 @@ class CardSyncClient(
                     localCounts = localCounts,
                     remoteExists = true,
                     remoteCounts = null,
+                    remoteContentSha256 = remoteSha256,
                 )
             }
             throw e
@@ -703,6 +759,7 @@ class CardSyncClient(
             remoteCounts = SyncLedgerCounts.fromEnvelope(remoteEnvelope),
             remoteExportedAt = remoteEnvelope.exportedAt,
             remoteDeviceId = remoteEnvelope.deviceId,
+            remoteContentSha256 = remoteSha256,
         )
     }
 
@@ -715,6 +772,8 @@ class CardSyncClient(
         direction: SyncOverwriteDirection,
         confirmedOverwrite: Boolean,
         targetLabel: String? = null,
+        expectedRemoteExists: Boolean? = null,
+        expectedRemoteSha256: String? = null,
     ): SyncOutcome = executeCloudOverwrite(
         repository = repository,
         deviceId = deviceId,
@@ -722,6 +781,8 @@ class CardSyncClient(
         syncPassphrase = syncPassphrase,
         direction = direction,
         confirmedOverwrite = confirmedOverwrite,
+        expectedRemoteExists = expectedRemoteExists,
+        expectedRemoteSha256 = expectedRemoteSha256,
     )
 
     fun executeCloudOverwrite(
@@ -731,13 +792,33 @@ class CardSyncClient(
         syncPassphrase: String,
         direction: SyncOverwriteDirection,
         confirmedOverwrite: Boolean,
+        expectedRemoteExists: Boolean? = null,
+        expectedRemoteSha256: String? = null,
     ): SyncOutcome {
         requireConfirmedOverwrite(confirmedOverwrite)
         requireValidPassphrase(syncPassphrase)
 
         return when (direction) {
             SyncOverwriteDirection.PUSH_OVERWRITE -> {
-                val existed = runCatching { store.readBytesOrNull()?.isNotEmpty() == true }.getOrDefault(false)
+                // Fail-closed: NEVER swallow SAF/transport/permission errors as "file does not exist".
+                val existingBytes = store.readBytesOrNull()
+                val existed = existingBytes != null && existingBytes.isNotEmpty()
+                if (expectedRemoteExists != null) {
+                    if (expectedRemoteExists != existed) {
+                        throw CardSyncException(
+                            "REMOTE_CONFLICT",
+                            "Cloud sync file existence changed since preview; preview again before overwriting",
+                        )
+                    }
+                    if (expectedRemoteExists && expectedRemoteSha256 != null && existingBytes != null) {
+                        if (sha256Hex(existingBytes) != expectedRemoteSha256) {
+                            throw CardSyncException(
+                                "REMOTE_CONFLICT",
+                                "Cloud sync file changed since preview; preview again before overwriting",
+                            )
+                        }
+                    }
+                }
                 val localEnvelope = repository.exportSyncEnvelope(deviceId)
                 val encrypted = encryptEnvelope(localEnvelope, syncPassphrase)
                 store.writeBytes(encrypted)
@@ -757,6 +838,12 @@ class CardSyncClient(
                     throw CardSyncException(
                         "REMOTE_NOT_FOUND",
                         "No encrypted cardstep-sync-v1.enc file found in the selected cloud target",
+                    )
+                }
+                if (expectedRemoteSha256 != null && sha256Hex(remoteBytes) != expectedRemoteSha256) {
+                    throw CardSyncException(
+                        "REMOTE_CONFLICT",
+                        "Cloud sync file changed since preview; preview again before pulling",
                     )
                 }
                 val remoteEnvelope = decryptAndValidateEnvelope(remoteBytes, syncPassphrase)
@@ -803,6 +890,7 @@ class CardSyncClient(
             )
         }
 
+        val remoteSha256 = sha256Hex(remoteFetch.bytes)
         val remoteEnvelope = try {
             decryptAndValidateEnvelope(remoteFetch.bytes, syncPassphrase)
         } catch (e: CardSyncException) {
@@ -815,6 +903,7 @@ class CardSyncClient(
                     remoteExists = true,
                     remoteCounts = null,
                     remoteEtag = remoteFetch.etag,
+                    remoteContentSha256 = remoteSha256,
                 )
             }
             throw e
@@ -829,6 +918,7 @@ class CardSyncClient(
             remoteExportedAt = remoteEnvelope.exportedAt,
             remoteDeviceId = remoteEnvelope.deviceId,
             remoteEtag = remoteFetch.etag,
+            remoteContentSha256 = remoteSha256,
         )
     }
 
@@ -841,6 +931,9 @@ class CardSyncClient(
         syncPassphrase: String,
         direction: SyncOverwriteDirection,
         confirmedOverwrite: Boolean,
+        expectedRemoteExists: Boolean? = null,
+        expectedRemoteEtag: String? = null,
+        expectedRemoteSha256: String? = null,
     ): SyncOutcome {
         requireConfirmedOverwrite(confirmedOverwrite)
         val targetUrl = resolveWebDavObjectUrl(baseUrl, allowLoopbackHttpForTest)
@@ -849,6 +942,24 @@ class CardSyncClient(
 
         return when (direction) {
             SyncOverwriteDirection.PUSH_OVERWRITE -> {
+                if (expectedRemoteExists != null && expectedRemoteEtag.isNullOrBlank()) {
+                    val current = fetchWebDavObject(targetUrl, authHeader)
+                    val currentExists = current != null
+                    if (currentExists != expectedRemoteExists) {
+                        throw CardSyncException(
+                            "REMOTE_CONFLICT",
+                            "Remote WebDAV file existence changed since preview; preview again before overwriting",
+                        )
+                    }
+                    if (expectedRemoteExists && expectedRemoteSha256 != null && current != null) {
+                        if (sha256Hex(current.bytes) != expectedRemoteSha256) {
+                            throw CardSyncException(
+                                "REMOTE_CONFLICT",
+                                "Remote WebDAV content changed since preview; preview again before overwriting",
+                            )
+                        }
+                    }
+                }
                 val localEnvelope = repository.exportSyncEnvelope(deviceId)
                 val encryptedOut = encryptEnvelope(localEnvelope, syncPassphrase)
                 var created = false
@@ -857,10 +968,19 @@ class CardSyncClient(
                         .url(targetUrl)
                         .put(encryptedOut.toRequestBody(OCTET_STREAM))
                     if (authHeader != null) putBuilder.header("Authorization", authHeader)
+                    if (expectedRemoteExists == false) {
+                        putBuilder.header("If-None-Match", "*")
+                    } else if (expectedRemoteExists == true && !expectedRemoteEtag.isNullOrBlank()) {
+                        putBuilder.header("If-Match", expectedRemoteEtag)
+                    }
                     httpClient.newCall(putBuilder.build()).execute().use { res ->
                         when (res.code) {
                             201 -> created = true
                             in 200..299 -> Unit
+                            412 -> throw CardSyncException(
+                                "REMOTE_CONFLICT",
+                                "Remote WebDAV file changed since preview (412)",
+                            )
                             401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
                             423, 503 -> throw RetryableHttpException(res.code)
                             else -> throw CardSyncException("HTTP_${res.code}", "WebDAV PUT failed with HTTP ${res.code}")
@@ -880,6 +1000,18 @@ class CardSyncClient(
             SyncOverwriteDirection.PULL_OVERWRITE -> {
                 val fetched = fetchWebDavObject(targetUrl, authHeader)
                     ?: throw CardSyncException("REMOTE_NOT_FOUND", "Remote cardstep-sync-v1.enc not found (404)")
+                if (!expectedRemoteEtag.isNullOrBlank() && !fetched.etag.isNullOrBlank() && fetched.etag != expectedRemoteEtag) {
+                    throw CardSyncException(
+                        "REMOTE_CONFLICT",
+                        "Remote WebDAV ETag changed since preview; preview again before pulling",
+                    )
+                }
+                if (expectedRemoteSha256 != null && sha256Hex(fetched.bytes) != expectedRemoteSha256) {
+                    throw CardSyncException(
+                        "REMOTE_CONFLICT",
+                        "Remote WebDAV content changed since preview; preview again before pulling",
+                    )
+                }
                 val remoteEnvelope = decryptAndValidateEnvelope(fetched.bytes, syncPassphrase)
                 val backupFile = repository.createPreOverwriteBackup()
                 val applied = repository.replaceAllFromEnvelope(remoteEnvelope)
@@ -1126,6 +1258,9 @@ class CardSyncClient(
 
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
         private val PAIRING_CODE_REGEX = Regex("^\\d{6}$")
+
+        private fun sha256Hex(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
         fun requireConfirmedOverwrite(confirmedOverwrite: Boolean) {
             if (!confirmedOverwrite) {

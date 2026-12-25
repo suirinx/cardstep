@@ -1,5 +1,5 @@
 // Narrow ports between the database layer (owned by db/) and backup/sync services.
-import type { CardStepSyncEnvelopeV1 } from '../../shared/types'
+import type { CardStepSyncEnvelopeV1, StorageState } from '../../shared/types'
 
 export interface BackupDbPort {
   /** Writes a consistent standalone SQLite copy (`VACUUM INTO`) to `targetPath` (must not exist). */
@@ -8,8 +8,8 @@ export interface BackupDbPort {
   livePath(): string
   /** Checkpoints (TRUNCATE) and closes the live DB so its files can be swapped. */
   closeForSwap(): void
-  /** Reopens the live DB after a swap (or after an aborted swap). */
-  reopenAfterSwap(): void
+  /** Reopens the live DB after a swap (or after an aborted swap), returning the opened storage state when available. */
+  reopenAfterSwap(): StorageState | void
 }
 
 export interface PreOverwriteBackupResult {

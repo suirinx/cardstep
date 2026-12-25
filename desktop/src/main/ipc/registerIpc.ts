@@ -3,10 +3,11 @@
 import { dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import type { ZodType } from 'zod'
 import { IPC_CHANNELS, type AppEvent, type ErrorCode, type Result } from '../../shared/ipc'
+import { localToday } from '../../shared/engine/dates'
 import { APP_VERSION, type BootstrapInfo, type LanSessionStatus } from '../../shared/types'
 import { AppError, type SqliteEngine } from '../db/sqliteEngine'
 import type { CardStepRepository } from '../db/repository'
-import { isTrustedFrameUrl, type SecurityGuard, type TrustedOriginOptions } from '../security/guard'
+import { isTrustedIpcSender, type SecurityGuard, type TrustedOriginOptions } from '../security/guard'
 import type { ReminderScheduler } from '../services/reminders/reminderScheduler'
 import type { PreOverwriteBackupResult } from '../services/ports'
 import type { LanSyncServer } from '../services/sync/lanSync'
@@ -108,7 +109,7 @@ export function registerIpcHandlers(deps: IpcRuntimeDeps): () => void {
     registeredChannels.push(channel)
     ipcMain.handle(channel, async (event, arg): Promise<Result<T>> => {
       try {
-        if (!isTrustedFrameUrl(event.senderFrame?.url, originOpts)) {
+        if (!isTrustedIpcSender(event.senderFrame, originOpts)) {
           return { ok: false, code: 'AUTH_FAILED', message: 'Untrusted IPC sender frame' }
         }
         if (!opts.allowWhenLocked) {
@@ -127,7 +128,7 @@ export function registerIpcHandlers(deps: IpcRuntimeDeps): () => void {
 
   // Activity heartbeat (fire-and-forget)
   const activityListener = (event: Electron.IpcMainEvent): void => {
-    if (!isTrustedFrameUrl(event.senderFrame?.url, originOpts)) return
+    if (!isTrustedIpcSender(event.senderFrame, originOpts)) return
     guard.recordActivity()
   }
   ipcMain.on(IPC_CHANNELS.reportActivity, activityListener)
@@ -340,7 +341,7 @@ export function registerIpcHandlers(deps: IpcRuntimeDeps): () => void {
   handle(IPC_CHANNELS.exportBackup, {}, async (_e, raw) => {
     const { passphrase } = parseWith(exportPassphraseSchema, raw)
     const win = deps.getWindow()
-    const dateStamp = new Date().toISOString().slice(0, 10)
+    const dateStamp = localToday()
     const dialogOpts: Electron.SaveDialogOptions = {
       defaultPath: `cardstep-backup-${dateStamp}.csbackup`,
       filters: [{ name: 'CardStep Backup', extensions: ['csbackup'] }]

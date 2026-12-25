@@ -524,4 +524,106 @@ describe('webdavSync (Direct Overwrite Preview + Confirmed Execute)', () => {
     )
     expect(seenRedirect).toBe('manual')
   })
+
+  it('N03: binds preview token to remote ETag/content, sends If-Match/If-None-Match, aborts on remote drift, and attaches AbortSignal timeout', async () => {
+    const cardLocal = makeCard('11111111-1111-4111-8111-111111111111', 'Local', '2026-01-10T00:00:00.000Z')
+    const cardRemoteV1 = makeCard('22222222-2222-4222-8222-222222222222', 'Remote V1', '2026-01-11T00:00:00.000Z')
+    const cardRemoteV2 = makeCard('33333333-3333-4333-8333-333333333333', 'Remote V2', '2026-01-12T00:00:00.000Z')
+    const blobV1 = await encryptSyncJson(makeEnvelope('dev-b', [cardRemoteV1]), BASE_CREDS.passphrase)
+    const blobV2 = await encryptSyncJson(makeEnvelope('dev-c', [cardRemoteV2]), BASE_CREDS.passphrase)
+
+    const port = new MemorySyncPort('dev-a', makeEnvelope('dev-a', [cardLocal]))
+    const tokenStore = new SyncOverwriteTokenStore()
+    const createBackup = (): PreOverwriteBackupResult => ({ filePath: '/tmp/b.sqlite', fileName: 'b.sqlite' })
+
+    // 1. ETag present -> PUT sends If-Match and aborts on HTTP 412 with REMOTE_CONFLICT
+    let seenIfMatch: string | null = null
+    let seenSignal: AbortSignal | null | undefined
+    const etagConflictFetch: FetchFn = async (_input, init) => {
+      seenSignal = init?.signal
+      const method = init?.method ?? 'GET'
+      if (method === 'GET') {
+        return new Response(new Uint8Array(blobV1), { status: 200, headers: { ETag: '"etag-v1"' } })
+      }
+      if (method === 'PUT') {
+        seenIfMatch = new Headers(init?.headers).get('if-match')
+        return new Response(null, { status: 412 })
+      }
+      return new Response(null, { status: 500 })
+    }
+    const p1 = await previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
+      fetch: etagConflictFetch
+    })
+    expect(seenSignal).toBeInstanceOf(AbortSignal)
+    await expectErrorCode(
+      executeWebdavOverwrite(
+        port,
+        BASE_CREDS,
+        { direction: 'push_overwrite', previewToken: p1.previewToken, confirmedOverwrite: true },
+        tokenStore,
+        createBackup,
+        { fetch: etagConflictFetch }
+      ),
+      'REMOTE_CONFLICT'
+    )
+    expect(seenIfMatch).toBe('"etag-v1"')
+
+    // 2. Server without ETag: remote changes between preview and push -> pre-PUT verification aborts before PUT
+    let getCount = 0
+    let putCalled = false
+    const noEtagDriftFetch: FetchFn = async (_input, init) => {
+      const method = init?.method ?? 'GET'
+      if (method === 'GET') {
+        getCount += 1
+        return new Response(new Uint8Array(getCount === 1 ? blobV1 : blobV2), { status: 200 })
+      }
+      putCalled = true
+      return new Response(null, { status: 204 })
+    }
+    const p2 = await previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
+      fetch: noEtagDriftFetch
+    })
+    await expectErrorCode(
+      executeWebdavOverwrite(
+        port,
+        BASE_CREDS,
+        { direction: 'push_overwrite', previewToken: p2.previewToken, confirmedOverwrite: true },
+        tokenStore,
+        createBackup,
+        { fetch: noEtagDriftFetch }
+      ),
+      'REMOTE_CONFLICT'
+    )
+    expect(putCalled).toBe(false)
+
+    // 3. pull_overwrite aborts with REMOTE_CONFLICT BEFORE backup/replace when remote changes after preview
+    let pullBackupCalls = 0
+    let pullGetCount = 0
+    const pullDriftFetch: FetchFn = async () => {
+      pullGetCount += 1
+      return new Response(new Uint8Array(pullGetCount === 1 ? blobV1 : blobV2), {
+        status: 200,
+        headers: { ETag: pullGetCount === 1 ? '"e1"' : '"e2"' }
+      })
+    }
+    const p3 = await previewWebdavOverwrite(port, BASE_CREDS, 'pull_overwrite', tokenStore, {
+      fetch: pullDriftFetch
+    })
+    await expectErrorCode(
+      executeWebdavOverwrite(
+        port,
+        BASE_CREDS,
+        { direction: 'pull_overwrite', previewToken: p3.previewToken, confirmedOverwrite: true },
+        tokenStore,
+        () => {
+          pullBackupCalls += 1
+          return createBackup()
+        },
+        { fetch: pullDriftFetch }
+      ),
+      'REMOTE_CONFLICT'
+    )
+    expect(pullBackupCalls).toBe(0)
+    expect(port.replaceCalls).toBe(0)
+  })
 })

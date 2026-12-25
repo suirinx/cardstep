@@ -1,5 +1,6 @@
 // Strict Zod validation schemas for all main-process IPC payloads.
 import { z } from 'zod'
+import { isValidIsoDate, isValidYm } from '../../shared/engine/dates'
 import {
   ANNUAL_FEE_MODES,
   CURRENCIES,
@@ -8,8 +9,14 @@ import {
   TX_TYPES
 } from '../../shared/types'
 
-const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
-const isoYm = z.string().regex(/^\d{4}-\d{2}$/)
+const isoDate = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine(isValidIsoDate, 'Invalid calendar date')
+const isoYm = z
+  .string()
+  .regex(/^\d{4}-\d{2}$/)
+  .refine(isValidYm, 'Invalid year-month')
 const nonEmptyId = z.string().min(1).max(128)
 const safeNonNegInt = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
 const safePosInt = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)

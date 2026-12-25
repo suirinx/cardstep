@@ -1,6 +1,6 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -11,6 +11,7 @@ import {
 import { encryptFile, isServiceError } from '../../src/main/services/crypto/envelopeCrypto'
 import type { BackupDbPort } from '../../src/main/services/ports'
 import { SCHEMA_V1_SQL } from '../../src/shared/schema'
+import type { StorageState } from '../../src/shared/types'
 
 const tempDirs: string[] = []
 const openDbs: DatabaseSync[] = []
@@ -58,6 +59,8 @@ class TestBackupDbPort implements BackupDbPort {
   closeCalls = 0
   reopenCalls = 0
   failNextReopen = false
+  returnReadOnlyNextReopen = false
+  lastSnapshotPath: string | null = null
 
   constructor(dbPath: string, initialDb: DatabaseSync) {
     this.path = dbPath
@@ -70,6 +73,7 @@ class TestBackupDbPort implements BackupDbPort {
   }
 
   snapshotTo(targetPath: string): void {
+    this.lastSnapshotPath = targetPath
     const escaped = targetPath.replace(/'/g, "''")
     this.getDb().exec(`VACUUM INTO '${escaped}'`)
   }
@@ -91,14 +95,21 @@ class TestBackupDbPort implements BackupDbPort {
     }
   }
 
-  reopenAfterSwap(): void {
+  reopenAfterSwap(): StorageState {
     this.reopenCalls += 1
     if (this.failNextReopen) {
       this.failNextReopen = false
       throw new Error('Simulated reopen failure')
     }
+    if (this.returnReadOnlyNextReopen) {
+      this.returnReadOnlyNextReopen = false
+      this.db = new DatabaseSync(':memory:')
+      openDbs.push(this.db)
+      return { mode: 'read_only', issue: 'corrupted_readonly', quarantineName: 'q.corrupt.db' }
+    }
     this.db = new DatabaseSync(this.path)
     openDbs.push(this.db)
+    return { mode: 'ok', issue: 'none', quarantineName: null }
   }
 }
 
@@ -252,5 +263,44 @@ describe('backupService', () => {
     const db = createSchemaDb(livePath, 'Short Pass Card')
     const port = new TestBackupDbPort(livePath, db)
     await expectErrorCode(exportBackup(port, '12345', join(dir, 'out.csbackup')), 'VALIDATION_ERROR')
+  })
+
+  it('N01: treats restore as FAILED and rolls back when reopenAfterSwap returns read_only without throwing', async () => {
+    const dir = await makeTmpDir()
+    const livePath = join(dir, 'n01.db')
+    const backupPath = join(dir, 'n01.csbackup')
+
+    const db = createSchemaDb(livePath, 'Restored Snapshot Card')
+    const port = new TestBackupDbPort(livePath, db)
+    await exportBackup(port, 'backup-pass', backupPath)
+
+    port.getDb().prepare('UPDATE credit_cards SET name = ?').run('Live Before N01')
+    port.returnReadOnlyNextReopen = true
+
+    await expectErrorCode(restoreBackup(port, 'backup-pass', backupPath), 'INVALID_FILE')
+    // Must have attempted reopen once (got read_only -> failed), then rolled back and reopened original live DB
+    expect(port.reopenCalls).toBe(2)
+    const row = port.getDb().prepare('SELECT name FROM credit_cards').get() as { name: string }
+    expect(row.name).toBe('Live Before N01')
+  })
+
+  it('N02: stages plaintext SQLite snapshot in app-private dir, never in user export directory, and cleans up', async () => {
+    const privateDir = await makeTmpDir()
+    const exportDir = await makeTmpDir()
+    const livePath = join(privateDir, 'cardstep.db')
+    const destPath = join(exportDir, 'user-export.csbackup')
+
+    const db = createSchemaDb(livePath, 'Private Staging Card')
+    const port = new TestBackupDbPort(livePath, db)
+
+    await exportBackup(port, 'strong-passphrase', destPath)
+    expect(port.lastSnapshotPath).not.toBeNull()
+    expect(resolve(dirname(port.lastSnapshotPath!))).not.toBe(resolve(exportDir))
+    expect(resolve(port.lastSnapshotPath!).startsWith(resolve(privateDir))).toBe(true)
+
+    // Plaintext temp snapshot cleaned up after export, and exportDir contains ONLY the encrypted archive
+    await expect(stat(port.lastSnapshotPath!)).rejects.toThrow()
+    const exportEntries = await readdir(exportDir)
+    expect(exportEntries).toEqual(['user-export.csbackup'])
   })
 })

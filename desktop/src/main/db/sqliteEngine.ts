@@ -45,7 +45,7 @@ function quarantineDatabaseFiles(dbPath: string): string | null {
     if (fs.existsSync(dbPath)) {
       fs.copyFileSync(dbPath, dest)
     }
-    for (const suffix of ['-wal', '-shm']) {
+    for (const suffix of ['-wal', '-shm', '-journal']) {
       const sidecar = `${dbPath}${suffix}`
       if (fs.existsSync(sidecar)) {
         try {
@@ -236,8 +236,8 @@ export class SqliteEngine implements BackupDbPort {
     this.close()
   }
 
-  reopenAfterSwap(): void {
-    this.open()
+  reopenAfterSwap(): StorageState {
+    return this.open()
   }
 
   /**

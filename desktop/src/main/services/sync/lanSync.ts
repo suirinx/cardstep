@@ -23,6 +23,9 @@ export const LAN_MODE_HEADER = 'X-CardStep-Mode'
 export const LAN_MAX_BODY_BYTES = 32 * 1024 * 1024
 export const LAN_DEFAULT_TTL_MS = 5 * 60 * 1000
 export const LAN_MAX_FAILED_ATTEMPTS = 5
+export const LAN_DEFAULT_TIMEOUT_MS = 30_000
+const LAN_SERVER_HEADERS_TIMEOUT_MS = 15_000
+const LAN_SERVER_REQUEST_TIMEOUT_MS = 60_000
 
 export interface LanSyncServerOptions {
   /** Interface address to bind the HTTP server to (defaults to '0.0.0.0'). */
@@ -260,6 +263,8 @@ export class LanSyncServer {
     const srv = createServer((req, res) => {
       void this.handleRequest(req, res)
     })
+    srv.headersTimeout = LAN_SERVER_HEADERS_TIMEOUT_MS
+    srv.requestTimeout = LAN_SERVER_REQUEST_TIMEOUT_MS
 
     const boundPort = await new Promise<number>((resolve, reject) => {
       srv.once('error', reject)
@@ -496,10 +501,11 @@ export async function exchangeWithLanPeer(
   url: string,
   code: string,
   envelope: CardStepSyncEnvelopeV1,
-  opts?: { fetch?: FetchFn; mode?: SyncOverwriteDirection }
+  opts?: { fetch?: FetchFn; mode?: SyncOverwriteDirection; timeoutMs?: number }
 ): Promise<CardStepSyncEnvelopeV1> {
   const fetchFn = opts?.fetch ?? globalThis.fetch
   const mode: SyncOverwriteDirection = opts?.mode ?? 'pull_overwrite'
+  const timeoutMs = opts?.timeoutMs ?? LAN_DEFAULT_TIMEOUT_MS
   const parsed = new URL(url)
   if (parsed.pathname === '' || parsed.pathname === '/') {
     parsed.pathname = LAN_SYNC_PATH
@@ -515,7 +521,8 @@ export async function exchangeWithLanPeer(
         [LAN_PAIRING_HEADER]: code,
         [LAN_MODE_HEADER]: mode
       },
-      body: new Uint8Array(encrypted)
+      body: new Uint8Array(encrypted),
+      signal: AbortSignal.timeout(timeoutMs)
     })
   } catch (err) {
     throw new ServiceError('NETWORK_ERROR', 'Failed to reach LAN sync peer', { cause: err })

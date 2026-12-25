@@ -1,6 +1,7 @@
 // Deterministic, associative, commutative, idempotent CardStepSyncEnvelopeV1 merge & validation.
 // Matches docs/CARDSTEP_V1_CONTRACT.md §5 and cross-platform wire agreement (#328/#329/#331).
 import { TABLE_COLUMNS } from '../schema'
+import { isValidIsoDate, isValidYm } from './dates'
 import {
   ANNUAL_FEE_MODES,
   APP_ID,
@@ -78,6 +79,26 @@ function optBit(obj: Record<string, unknown>, key: string, fallback: number, ctx
   throw new Error(`${ctx}.${key} must be 0 or 1`)
 }
 
+function reqIsoDate(obj: Record<string, unknown>, key: string, ctx: string): string {
+  const v = reqString(obj, key, ctx)
+  if (!isValidIsoDate(v)) throw new Error(`${ctx}.${key} must be a valid ISO date (YYYY-MM-DD)`)
+  return v
+}
+
+function reqIsoYm(obj: Record<string, unknown>, key: string, ctx: string): string {
+  const v = reqString(obj, key, ctx)
+  if (!isValidYm(v)) throw new Error(`${ctx}.${key} must be a valid year-month (YYYY-MM)`)
+  return v
+}
+
+function optIsoDateOrEmpty(obj: Record<string, unknown>, key: string, ctx: string): string {
+  const v = optString(obj, key, '', ctx)
+  if (v !== '' && !isValidIsoDate(v)) {
+    throw new Error(`${ctx}.${key} must be empty or a valid ISO date (YYYY-MM-DD)`)
+  }
+  return v
+}
+
 function validateCardRow(raw: unknown, idx: number): CreditCardRow {
   const ctx = `cards[${idx}]`
   if (!isRecord(raw)) throw new Error(`${ctx} must be an object`)
@@ -110,7 +131,7 @@ function validateCardRow(raw: unknown, idx: number): CreditCardRow {
     annual_fee_minor: optInt(raw, 'annual_fee_minor', 0, ctx),
     annual_fee_target_count: optInt(raw, 'annual_fee_target_count', 0, ctx),
     annual_fee_target_minor: optInt(raw, 'annual_fee_target_minor', 0, ctx),
-    annual_fee_cycle_start: optString(raw, 'annual_fee_cycle_start', '', ctx),
+    annual_fee_cycle_start: optIsoDateOrEmpty(raw, 'annual_fee_cycle_start', ctx),
     annual_fee_manual_swipes: optInt(raw, 'annual_fee_manual_swipes', 0, ctx),
     annual_fee_waived: optBit(raw, 'annual_fee_waived', 0, ctx),
     accent_color: optString(raw, 'accent_color', '#D6B872', ctx),
@@ -140,9 +161,9 @@ function validateStatementRow(raw: unknown, idx: number): CardStatementRow {
   return {
     id,
     card_id: cardId,
-    cycle_month: reqString(raw, 'cycle_month', ctx),
-    statement_date: reqString(raw, 'statement_date', ctx),
-    due_date: reqString(raw, 'due_date', ctx),
+    cycle_month: reqIsoYm(raw, 'cycle_month', ctx),
+    statement_date: reqIsoDate(raw, 'statement_date', ctx),
+    due_date: reqIsoDate(raw, 'due_date', ctx),
     statement_total_minor: total,
     min_payment_minor: minPay,
     paid_minor: paid,
@@ -169,7 +190,7 @@ function validateTransactionRow(raw: unknown, idx: number): CardTransactionRow {
     id,
     card_id: cardId,
     tx_type: txType,
-    tx_date: reqString(raw, 'tx_date', ctx),
+    tx_date: reqIsoDate(raw, 'tx_date', ctx),
     amount_minor: amount,
     currency: optString(raw, 'currency', 'CNY', ctx),
     category: optString(raw, 'category', 'general', ctx),
@@ -212,7 +233,7 @@ function validateInstallmentRow(raw: unknown, idx: number): InstallmentPlanRow {
     paid_terms: paidTerms,
     monthly_principal_minor: monthlyPrincipal,
     monthly_fee_minor: monthlyFee,
-    start_month: reqString(raw, 'start_month', ctx),
+    start_month: reqIsoYm(raw, 'start_month', ctx),
     status,
     note: optString(raw, 'note', '', ctx),
     created_at: reqString(raw, 'created_at', ctx),

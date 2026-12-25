@@ -183,4 +183,98 @@ describe('syncMergeEngine — deterministic convergent merge', () => {
     expect(() => validateEnvelope({ ...a, schemaVersion: 2 })).toThrow()
     expect(() => validateEnvelope({ ...a, appId: 'com.example.other' })).toThrow()
   })
+
+  it('N04: rejects impossible calendar dates on cards, statements, transactions, and installments while accepting leap day', () => {
+    // Leap day 2024-02-29 accepted
+    expect(() =>
+      validateEnvelope(
+        baseEnvelope({
+          cards: [{ ...cardA, annual_fee_cycle_start: '2024-02-29' }]
+        })
+      )
+    ).not.toThrow()
+
+    // Impossible dates rejected
+    expect(() =>
+      validateEnvelope(
+        baseEnvelope({
+          cards: [{ ...cardA, annual_fee_cycle_start: '2026-02-31' }]
+        })
+      )
+    ).toThrow(/annual_fee_cycle_start/)
+
+    expect(() =>
+      validateEnvelope(
+        baseEnvelope({
+          cards: [cardA],
+          transactions: [
+            {
+              id: 'tx-bad-date',
+              card_id: 'card-1',
+              tx_type: 'spend',
+              tx_date: '2026-02-31',
+              amount_minor: 1000,
+              currency: 'CNY',
+              category: 'general',
+              merchant: '',
+              note: '',
+              reverses_tx_id: null,
+              statement_id: null,
+              created_at: '2026-03-01T00:00:00.000Z',
+              updated_at: '2026-03-01T00:00:00.000Z'
+            }
+          ]
+        })
+      )
+    ).toThrow(/tx_date/)
+
+    expect(() =>
+      validateEnvelope(
+        baseEnvelope({
+          cards: [cardA],
+          statements: [
+            {
+              id: 'stmt-bad-ym',
+              card_id: 'card-1',
+              cycle_month: '2026-13',
+              statement_date: '2026-03-10',
+              due_date: '2026-03-28',
+              statement_total_minor: 1000,
+              min_payment_minor: 100,
+              paid_minor: 0,
+              status: 'open',
+              note: '',
+              created_at: '2026-03-01T00:00:00.000Z',
+              updated_at: '2026-03-01T00:00:00.000Z'
+            }
+          ]
+        })
+      )
+    ).toThrow(/cycle_month/)
+
+    expect(() =>
+      validateEnvelope(
+        baseEnvelope({
+          cards: [cardA],
+          installments: [
+            {
+              id: 'inst-bad-ym',
+              card_id: 'card-1',
+              title: 'Laptop',
+              total_principal_minor: 10000,
+              total_terms: 6,
+              paid_terms: 0,
+              monthly_principal_minor: 1667,
+              monthly_fee_minor: 0,
+              start_month: '2026-00',
+              status: 'active',
+              note: '',
+              created_at: '2026-03-01T00:00:00.000Z',
+              updated_at: '2026-03-01T00:00:00.000Z'
+            }
+          ]
+        })
+      )
+    ).toThrow(/start_month/)
+  })
 })

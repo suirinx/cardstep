@@ -8,6 +8,8 @@ import io.github.suirinx.cardstep.data.model.CreditCard
 import io.github.suirinx.cardstep.data.model.InstallmentPlan
 import io.github.suirinx.cardstep.data.model.LedgerSnapshot
 import io.github.suirinx.cardstep.data.model.ReminderDismissal
+import java.time.LocalDate
+import java.time.YearMonth
 
 /**
  * Deterministic, associative, commutative, idempotent merge engine matching the cross-platform
@@ -35,9 +37,46 @@ object CardSyncMergeEngine {
     fun statementTombstoneKey(statementId: String): String = "$TOMBSTONE_STATEMENT_PREFIX$statementId"
     fun installmentTombstoneKey(installmentId: String): String = "$TOMBSTONE_INSTALLMENT_PREFIX$installmentId"
 
+    private val ISO_DATE_RE = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+    private val ISO_YM_RE = Regex("^\\d{4}-\\d{2}$")
+
+    private fun requireValidIsoDate(value: String, field: String) {
+        require(ISO_DATE_RE.matches(value)) { "$field must be a valid ISO date (YYYY-MM-DD): $value" }
+        val parsed = runCatching { LocalDate.parse(value) }.getOrNull()
+        require(parsed != null && parsed.toString() == value) {
+            "$field is not a valid calendar date: $value"
+        }
+    }
+
+    private fun requireValidIsoYm(value: String, field: String) {
+        require(ISO_YM_RE.matches(value)) { "$field must be a valid year-month (YYYY-MM): $value" }
+        val parsed = runCatching { YearMonth.parse(value) }.getOrNull()
+        require(parsed != null && parsed.toString() == value) {
+            "$field is not a valid year-month: $value"
+        }
+    }
+
     fun validateEnvelope(envelope: CardStepSyncEnvelopeV1) {
         require(envelope.schemaVersion == 1) { "Unsupported sync schemaVersion: ${envelope.schemaVersion}" }
         require(envelope.appId == CARDSTEP_APP_ID) { "Mismatched sync appId: ${envelope.appId}" }
+        envelope.cards.forEachIndexed { idx, card ->
+            require(card.billingDay in 1..31) { "cards[$idx].billingDay out of range" }
+            require(card.dueDay in 1..31) { "cards[$idx].dueDay out of range" }
+            if (card.annualFeeCycleStart.isNotEmpty()) {
+                requireValidIsoDate(card.annualFeeCycleStart, "cards[$idx].annualFeeCycleStart")
+            }
+        }
+        envelope.statements.forEachIndexed { idx, stmt ->
+            requireValidIsoYm(stmt.cycleMonth, "statements[$idx].cycleMonth")
+            requireValidIsoDate(stmt.statementDate, "statements[$idx].statementDate")
+            requireValidIsoDate(stmt.dueDate, "statements[$idx].dueDate")
+        }
+        envelope.transactions.forEachIndexed { idx, tx ->
+            requireValidIsoDate(tx.txDate, "transactions[$idx].txDate")
+        }
+        envelope.installments.forEachIndexed { idx, inst ->
+            requireValidIsoYm(inst.startMonth, "installments[$idx].startMonth")
+        }
     }
 
     fun mergeEnvelopes(

@@ -11,10 +11,18 @@ import { ServiceError } from '../crypto/envelopeCrypto'
 export const OVERWRITE_TOKEN_TTL_MS = 5 * 60 * 1000
 const MAX_ACTIVE_TOKENS = 24
 
-interface PendingOverwriteToken {
+export interface RemoteVersionBinding {
+  remoteExists: boolean
+  etag: string | null
+  lastModified: string | null
+  contentSha256: string | null
+}
+
+export interface PendingOverwriteToken {
   transport: SyncTransportKind
   direction: SyncOverwriteDirection
   targetKey: string
+  remoteVersion?: RemoteVersionBinding
   expiresAt: number
 }
 
@@ -58,6 +66,7 @@ export class SyncOverwriteTokenStore {
     transport: SyncTransportKind
     direction: SyncOverwriteDirection
     targetKey: string
+    remoteVersion?: RemoteVersionBinding
   }): string {
     const nowMs = this.now()
     this.pruneExpired(nowMs)
@@ -73,6 +82,7 @@ export class SyncOverwriteTokenStore {
       transport: params.transport,
       direction: params.direction,
       targetKey: params.targetKey,
+      remoteVersion: params.remoteVersion,
       expiresAt: nowMs + this.ttlMs
     })
     return token
@@ -84,7 +94,7 @@ export class SyncOverwriteTokenStore {
     targetKey: string
     previewToken: unknown
     confirmedOverwrite: unknown
-  }): void {
+  }): PendingOverwriteToken {
     assertExplicitConfirmation(params.confirmedOverwrite)
 
     if (typeof params.previewToken !== 'string' || params.previewToken.trim().length === 0) {
@@ -118,6 +128,7 @@ export class SyncOverwriteTokenStore {
 
     // Consume immediately (one-time use)
     this.tokens.delete(params.previewToken)
+    return entry
   }
 
   clear(): void {

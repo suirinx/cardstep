@@ -8,7 +8,7 @@ import {
   deriveStatementStatus
 } from '../../shared/engine/cardLedgerEngine'
 import { isoTimestamp, isValidIsoDate, isValidYm, localToday } from '../../shared/engine/dates'
-import { makeTombstoneKey } from '../../shared/engine/syncMergeEngine'
+import { makeTombstoneKey, validateEnvelope } from '../../shared/engine/syncMergeEngine'
 import type {
   CardInput,
   InstallmentInput,
@@ -1007,6 +1007,15 @@ export class CardStepRepository implements SyncDataPort {
    */
   replaceAllFromEnvelope(envelope: CardStepSyncEnvelopeV1): void {
     this.engine.assertWritable()
+    let validated: CardStepSyncEnvelopeV1
+    try {
+      validated = validateEnvelope(envelope)
+    } catch (err) {
+      throw new AppError(
+        'INVALID_FILE',
+        err instanceof Error ? err.message : 'Sync envelope failed validation'
+      )
+    }
     const liveDb = this.engine.handle()
     liveDb.exec('PRAGMA foreign_keys = ON;')
 
@@ -1029,7 +1038,7 @@ export class CardStepRepository implements SyncDataPort {
           annual_fee_waived, accent_color, memo, sort_order, archived_at, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      for (const c of envelope.cards) {
+      for (const c of validated.cards) {
         insertCard.run(
           c.id,
           c.name,
@@ -1064,7 +1073,7 @@ export class CardStepRepository implements SyncDataPort {
           statement_total_minor, min_payment_minor, paid_minor, status, note, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      for (const s of envelope.statements) {
+      for (const s of validated.statements) {
         insertStmt.run(
           s.id,
           s.card_id,
@@ -1082,8 +1091,8 @@ export class CardStepRepository implements SyncDataPort {
       }
 
       // Insert original transactions first, then reversals so self-FK `reverses_tx_id` always resolves
-      const baseTxs = envelope.transactions.filter((t) => t.reverses_tx_id === null)
-      const revTxs = envelope.transactions.filter((t) => t.reverses_tx_id !== null)
+      const baseTxs = validated.transactions.filter((t) => t.reverses_tx_id === null)
+      const revTxs = validated.transactions.filter((t) => t.reverses_tx_id !== null)
       const insertTx = db.prepare(
         `INSERT INTO card_transactions (
           id, card_id, tx_type, tx_date, amount_minor, currency,
@@ -1114,7 +1123,7 @@ export class CardStepRepository implements SyncDataPort {
           monthly_principal_minor, monthly_fee_minor, start_month, status, note, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      for (const i of envelope.installments) {
+      for (const i of validated.installments) {
         insertInst.run(
           i.id,
           i.card_id,
@@ -1135,7 +1144,7 @@ export class CardStepRepository implements SyncDataPort {
       const insertDismissal = db.prepare(
         'INSERT OR REPLACE INTO reminder_dismissals (dedupe_key, dismissed_at) VALUES (?, ?)'
       )
-      for (const d of envelope.dismissals) {
+      for (const d of validated.dismissals) {
         insertDismissal.run(d.dedupe_key, d.dismissed_at)
       }
 

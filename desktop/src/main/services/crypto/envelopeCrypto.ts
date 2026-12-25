@@ -9,6 +9,7 @@ import { createCipheriv, createDecipheriv, hkdf, randomBytes, randomUUID, scrypt
 import { createReadStream, createWriteStream } from 'node:fs'
 import { open, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip, createGzip, gunzip, gzip } from 'node:zlib'
 import { promisify } from 'node:util'
@@ -410,7 +411,8 @@ export async function decryptFile(
   kind: EnvelopeKind,
   srcPath: string,
   destPath: string,
-  passphrase: string
+  passphrase: string,
+  maxPlaintext: number = MAX_SYNC_PLAINTEXT
 ): Promise<{ bytes: number; header: EnvelopeHeaderV1 }> {
   const prefix = await readFilePrefix(kind, srcPath)
   const key = await deriveEnvelopeKey(kind, passphrase, prefix.salt)
@@ -434,12 +436,25 @@ export async function decryptFile(
       throw err
     }
     try {
+      let decompressedBytes = 0
+      const byteLimiter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          decompressedBytes += chunk.length
+          if (decompressedBytes > maxPlaintext) {
+            callback(invalid(`Decompressed payload exceeds ${maxPlaintext} byte limit`))
+            return
+          }
+          callback(null, chunk)
+        }
+      })
       await pipeline(
         createReadStream(tmpGz, { highWaterMark: STREAM_CHUNK }),
         createGunzip({ chunkSize: STREAM_CHUNK }),
+        byteLimiter,
         createWriteStream(tmpOut, { flags: 'wx', highWaterMark: STREAM_CHUNK })
       )
     } catch (err) {
+      if (isServiceError(err)) throw err
       throw invalid('Payload is not valid gzip', err)
     }
     const { size } = await stat(tmpOut)

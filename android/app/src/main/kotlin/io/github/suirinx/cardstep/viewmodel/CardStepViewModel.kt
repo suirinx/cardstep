@@ -739,6 +739,8 @@ class CardStepViewModel(
                             direction = op.direction,
                             confirmedOverwrite = true,
                             targetLabel = op.label,
+                            expectedRemoteExists = preview?.remoteExists,
+                            expectedRemoteSha256 = preview?.remoteContentSha256,
                         )
                         is PendingOverwriteOperation.WebDav -> container.syncClient.executeWebDavOverwrite(
                             repository = container.repository,
@@ -749,6 +751,9 @@ class CardStepViewModel(
                             syncPassphrase = op.passphrase,
                             direction = op.direction,
                             confirmedOverwrite = true,
+                            expectedRemoteExists = preview?.remoteExists,
+                            expectedRemoteEtag = preview?.remoteEtag,
+                            expectedRemoteSha256 = preview?.remoteContentSha256,
                         )
                         is PendingOverwriteOperation.Lan -> container.syncClient.executeLanOverwrite(
                             repository = container.repository,

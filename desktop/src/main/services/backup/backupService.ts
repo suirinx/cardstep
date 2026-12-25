@@ -11,6 +11,11 @@ import type { BackupDbPort, PreOverwriteBackupResult } from '../ports'
 
 const SQLITE_HEADER_MAGIC = 'SQLite format 3\0'
 
+export interface ExportBackupOptions {
+  /** Private temp directory for staging plaintext SQLite snapshot (defaults to `<dirname(livePath)>/.backup-staging`). */
+  tempDir?: string
+}
+
 export interface ExportBackupResult {
   fileName: string
   bytes: number
@@ -47,7 +52,7 @@ async function fileExists(path: string): Promise<boolean> {
 }
 
 async function removeWalShm(dbPath: string): Promise<void> {
-  await Promise.all([safeRm(`${dbPath}-wal`), safeRm(`${dbPath}-shm`)])
+  await Promise.all([safeRm(`${dbPath}-wal`), safeRm(`${dbPath}-shm`), safeRm(`${dbPath}-journal`)])
 }
 
 async function moveFile(src: string, dest: string): Promise<void> {
@@ -206,12 +211,14 @@ export function createPreOverwriteBackup(
 
 /**
  * Exports the live database as a `.csbackup` file:
- * `VACUUM INTO` isolated temp → stream-encrypt (64 KiB chunks) → atomic rename to `destPath`.
+ * `VACUUM INTO` app-private temp dir -> stream-encrypt (64 KiB chunks) -> atomic rename to `destPath`.
+ * Plaintext SQLite snapshots are NEVER staged inside the user's export/sync output directory.
  */
 export async function exportBackup(
   port: BackupDbPort,
   passphrase: string,
-  destPath: string
+  destPath: string,
+  opts?: ExportBackupOptions
 ): Promise<ExportBackupResult> {
   if (typeof passphrase !== 'string' || passphrase.length < MIN_PASSPHRASE_LENGTH) {
     throw new ServiceError(
@@ -219,7 +226,9 @@ export async function exportBackup(
       `Backup passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`
     )
   }
-  const snapshotPath = join(dirname(destPath), `.cardstep-snapshot-${randomUUID()}.sqlite`)
+  const privateStagingDir = opts?.tempDir ?? join(dirname(port.livePath()), '.backup-staging')
+  mkdirSync(privateStagingDir, { recursive: true, mode: 0o700 })
+  const snapshotPath = join(privateStagingDir, `.cardstep-snapshot-${randomUUID()}.sqlite`)
   try {
     port.snapshotTo(snapshotPath)
     const { bytes } = await encryptFile('backup', snapshotPath, destPath, passphrase)
@@ -267,7 +276,13 @@ export async function restoreBackup(
       liveModified = true
       await moveFile(candidatePath, livePath)
       await removeWalShm(livePath)
-      port.reopenAfterSwap()
+      const reopenedState = port.reopenAfterSwap()
+      if (reopenedState && reopenedState.mode !== 'ok') {
+        throw new ServiceError(
+          'INVALID_FILE',
+          `Restored database failed to reopen in writable mode (${reopenedState.issue})`
+        )
+      }
       return { fileName: basename(srcPath), preRestorePath }
     } catch (swapErr) {
       try {

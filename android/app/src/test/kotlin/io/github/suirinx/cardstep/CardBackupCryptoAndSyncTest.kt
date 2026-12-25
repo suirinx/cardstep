@@ -832,4 +832,132 @@ class CardBackupCryptoAndSyncTest {
             repo.close()
         }
     }
+
+    @Test
+    fun auditHardening_n03VersionConflict_cloudFailClosed_n04InvalidDates_andSafTruncation() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = CardStepRepository(context, dbName = "audit-hardening.db")
+        repo.boot()
+        try {
+            repo.upsertCard(
+                CreditCard(
+                    id = "c-audit-1",
+                    name = "Audit Card",
+                    billingDay = 5,
+                    dueDay = 25,
+                    createdAt = "2026-03-01T00:00:00.000Z",
+                    updatedAt = "2026-03-01T00:00:00.000Z",
+                ),
+            )
+
+            // 1. N04: CardSyncMergeEngine rejects impossible calendar dates
+            val badDateEnv = CardStepSyncEnvelopeV1(
+                deviceId = "d1",
+                exportedAt = "2026-03-01T00:00:00.000Z",
+                cards = listOf(
+                    CreditCard(
+                        id = "c1",
+                        name = "Bad Date Card",
+                        billingDay = 5,
+                        dueDay = 25,
+                        annualFeeCycleStart = "2026-02-31",
+                        createdAt = "2026-03-01T00:00:00.000Z",
+                        updatedAt = "2026-03-01T00:00:00.000Z",
+                    ),
+                ),
+            )
+            assertThrows(IllegalArgumentException::class.java) {
+                io.github.suirinx.cardstep.domain.CardSyncMergeEngine.validateEnvelope(badDateEnv)
+            }
+
+            // 2. N03: Android executeCloudOverwrite push FAILS CLOSED when read throws permission/read error
+            var writeAttempted = false
+            val failingStore = object : io.github.suirinx.cardstep.sync.CloudSyncFileStore {
+                override val displayLabel: String = "Broken Cloud"
+                override fun readBytesOrNull(): ByteArray? {
+                    throw CardSyncException("SAF_PERMISSION_DENIED", "Permission expired")
+                }
+                override fun writeBytes(bytes: ByteArray) {
+                    writeAttempted = true
+                }
+            }
+            val client = CardSyncClient(allowLoopbackHttpForTest = true, sleepMs = {})
+            val cloudErr = assertThrows(CardSyncException::class.java) {
+                client.executeCloudOverwrite(
+                    repository = repo,
+                    deviceId = "android-1",
+                    store = failingStore,
+                    syncPassphrase = "sync-pass-99",
+                    direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                    confirmedOverwrite = true,
+                )
+            }
+            assertEquals("SAF_PERMISSION_DENIED", cloudErr.code)
+            assertFalse("Must not write when pre-read fails", writeAttempted)
+
+            // 3. N03: WebDAV ETag If-Match 412 conflict aborts with REMOTE_CONFLICT
+            val remoteBlobV1 = CardBackupCrypto.encryptSyncBytes(
+                json.encodeToString(
+                    CardStepSyncEnvelopeV1.serializer(),
+                    repo.exportSyncEnvelope("desktop-1"),
+                ).toByteArray(Charsets.UTF_8),
+                "sync-pass-99",
+            )
+            val server = MockWebServer()
+            server.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "\"etag-1\"").setBody(Buffer().write(remoteBlobV1)))
+            server.enqueue(MockResponse().setResponseCode(412))
+            server.start()
+            try {
+                val baseUrl = server.url("/dav").toString()
+                val preview = client.previewWebDavOverwrite(
+                    repository = repo,
+                    baseUrl = baseUrl,
+                    username = "alice",
+                    password = "secret",
+                    syncPassphrase = "sync-pass-99",
+                    direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                )
+                assertEquals("\"etag-1\"", preview.remoteEtag)
+                assertNotNull(preview.remoteContentSha256)
+
+                val conflictErr = assertThrows(CardSyncException::class.java) {
+                    client.executeWebDavOverwrite(
+                        repository = repo,
+                        deviceId = "android-1",
+                        baseUrl = baseUrl,
+                        username = "alice",
+                        password = "secret",
+                        syncPassphrase = "sync-pass-99",
+                        direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                        confirmedOverwrite = true,
+                        expectedRemoteExists = preview.remoteExists,
+                        expectedRemoteEtag = preview.remoteEtag,
+                        expectedRemoteSha256 = preview.remoteContentSha256,
+                    )
+                }
+                assertEquals("REMOTE_CONFLICT", conflictErr.code)
+                server.takeRequest() // preview GET
+                val putReq = server.takeRequest()
+                assertEquals("PUT", putReq.method)
+                assertEquals("\"etag-1\"", putReq.getHeader("If-Match"))
+            } finally {
+                server.shutdown()
+            }
+
+            // 4. SAF local file overwrite shorter payload leaves zero trailing bytes
+            val safDir = kotlin.io.path.createTempDirectory("saf-trunc-").toFile()
+            try {
+                val safFile = File(safDir, CardSyncClient.SYNC_OBJECT_NAME)
+                val store = SafCloudSyncFileStore(context, Uri.fromFile(safFile))
+                store.writeBytes(ByteArray(4096) { 0x5A })
+                val shorter = ByteArray(128) { 0x33 }
+                store.writeBytes(shorter)
+                assertArrayEquals(shorter, store.readBytesOrNull())
+            } finally {
+                safDir.deleteRecursively()
+            }
+        } finally {
+            repo.close()
+        }
+    }
 }

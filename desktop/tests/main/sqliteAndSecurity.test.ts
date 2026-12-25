@@ -8,12 +8,16 @@ import { CardStepRepository } from '../../src/main/db/repository'
 import { AppError, SqliteEngine } from '../../src/main/db/sqliteEngine'
 import {
   isTrustedFrameUrl,
+  isTrustedIpcSender,
   redactSensitiveLogText,
   SecurityGuard
 } from '../../src/main/security/guard'
 import { PendingNavigationQueue } from '../../src/main/navigationQueue'
 import {
   exportPassphraseSchema,
+  installmentInputSchema,
+  statementInputSchema,
+  txInputSchema,
   webdavConfigSchema,
   cloudFolderConfigSchema
 } from '../../src/main/ipc/schemas'
@@ -721,5 +725,166 @@ describe('DeviceLockStore, SecurityGuard, Privacy Notifications & UpdateService'
         passphrase: '12345'
       }).success
     ).toBe(false)
+  })
+
+  it('hardens IPC frame host/parent checks, IPC calendar date schemas, and UpdateService redirects/size caps', async () => {
+    const rendererPath = path.resolve('out/renderer/index.html')
+    const opts = { isPackaged: true, rendererHtmlPath: rendererPath }
+    const expectedFileUrl = new URL(`file:///${rendererPath.replace(/\\/g, '/').replace(/^\/+/, '')}`).toString()
+
+    // Remote SMB/UNC hostname on file:// rejected
+    expect(isTrustedFrameUrl(`file://attacker/${rendererPath.replace(/\\/g, '/').replace(/^\/+/, '')}`, opts)).toBe(false)
+    // Child iframe rejected; top-level renderer accepted
+    expect(isTrustedIpcSender({ url: expectedFileUrl, parent: { id: 1 } }, opts)).toBe(false)
+    expect(isTrustedIpcSender({ url: expectedFileUrl, parent: null }, opts)).toBe(true)
+
+    // Strict real calendar date validation at Zod IPC layer (N04)
+    expect(
+      txInputSchema.safeParse({
+        cardId: 'c1',
+        txType: 'spend',
+        txDate: '2026-02-31',
+        amountMinor: 100,
+        category: 'general',
+        merchant: '',
+        note: ''
+      }).success
+    ).toBe(false)
+    expect(
+      statementInputSchema.safeParse({
+        cardId: 'c1',
+        cycleMonth: '2026-13',
+        statementDate: '2026-03-10',
+        dueDate: '2026-03-28',
+        statementTotalMinor: 1000,
+        minPaymentMinor: 100,
+        note: ''
+      }).success
+    ).toBe(false)
+    expect(
+      installmentInputSchema.safeParse({
+        cardId: 'c1',
+        title: 'Plan',
+        totalPrincipalMinor: 1000,
+        totalTerms: 3,
+        paidTerms: 0,
+        monthlyFeeMinor: 0,
+        startMonth: '2026-00',
+        note: ''
+      }).success
+    ).toBe(false)
+
+    // UpdateService: block untrusted redirect host, close html_url prefix, and enforce maxDownloadBytes
+    const dir = makeTempDir('cardstep-upd-sec-')
+    const payload = Buffer.from('A'.repeat(2048))
+    const payloadHash = crypto.createHash('sha256').update(payload).digest('hex')
+
+    const evilRedirectFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      expect(init?.redirect).toBe('manual')
+      expect(init?.signal).toBeInstanceOf(AbortSignal)
+      if (url.endsWith('/releases/latest')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.2.0',
+            html_url: 'https://github.com/suirinx/cardstep-evil/releases/tag/v1.2.0',
+            assets: [
+              {
+                name: 'CardStep-Setup-1.2.0.exe',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.2.0/CardStep-Setup-1.2.0.exe',
+                size: payload.length
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.2.0/SHA256SUMS.txt',
+                size: 100
+              }
+            ]
+          }),
+          { status: 200 }
+        )
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return new Response(`${payloadHash}  CardStep-Setup-1.2.0.exe\n`, { status: 200 })
+      }
+      if (url.startsWith('https://github.com/suirinx/cardstep/releases/download/')) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'https://evil.attacker.example/CardStep-Setup-1.2.0.exe' }
+        })
+      }
+      return new Response(payload, { status: 200 })
+    }) as typeof fetch
+
+    const svcEvil = new UpdateService({
+      fetchFn: evilRedirectFetch,
+      updatesDir: dir,
+      currentVersion: '1.0.0',
+      installKind: 'installer',
+      platform: 'win32',
+      arch: 'x64',
+      openPath: async () => undefined,
+      showItemInFolder: () => undefined,
+      openExternal: async () => undefined
+    })
+    const check = await svcEvil.checkForUpdates()
+    expect(check.releaseUrl).toBe('https://github.com/suirinx/cardstep/releases/latest')
+    await expect(svcEvil.downloadUpdate()).rejects.toMatchObject({ code: 'HTTPS_REQUIRED' })
+
+    // Allowed redirect hop + maxDownloadBytes cap
+    const capFetch = (async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.endsWith('/releases/latest')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.2.0',
+            html_url: 'https://github.com/suirinx/cardstep/releases/tag/v1.2.0',
+            assets: [
+              {
+                name: 'CardStep-Setup-1.2.0.exe',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.2.0/CardStep-Setup-1.2.0.exe',
+                size: payload.length
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                browser_download_url:
+                  'https://github.com/suirinx/cardstep/releases/download/v1.2.0/SHA256SUMS.txt',
+                size: 100
+              }
+            ]
+          }),
+          { status: 200 }
+        )
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return new Response(`${payloadHash}  CardStep-Setup-1.2.0.exe\n`, { status: 200 })
+      }
+      if (url.startsWith('https://github.com/suirinx/cardstep/releases/download/')) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'https://objects.githubusercontent.com/cardstep/CardStep-Setup-1.2.0.exe' }
+        })
+      }
+      return new Response(payload, { status: 200 })
+    }) as typeof fetch
+
+    const svcCap = new UpdateService({
+      fetchFn: capFetch,
+      updatesDir: dir,
+      currentVersion: '1.0.0',
+      installKind: 'installer',
+      platform: 'win32',
+      arch: 'x64',
+      maxDownloadBytes: 512,
+      openPath: async () => undefined,
+      showItemInFolder: () => undefined,
+      openExternal: async () => undefined
+    })
+    await svcCap.checkForUpdates()
+    await expect(svcCap.downloadUpdate()).rejects.toMatchObject({ code: 'INVALID_FILE' })
+    expect(fs.readdirSync(dir)).toEqual([])
   })
 })
