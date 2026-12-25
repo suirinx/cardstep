@@ -564,7 +564,9 @@ class CardBackupCryptoAndSyncTest {
 
                 val pullReq = server.takeRequest()
                 assertEquals("/api/sync/v1/exchange", pullReq.path)
-                assertEquals("482910", pullReq.getHeader(CardSyncClient.HEADER_PAIRING))
+                val pullPairing = requireNotNull(pullReq.getHeader(CardSyncClient.HEADER_PAIRING))
+                assertTrue("Expected v2 derived LAN auth header: $pullPairing", pullPairing.matches(Regex("^v2\\.[0-9a-f]{32}\\.[0-9a-f]{64}$")))
+                assertFalse("Raw pairing code must never appear in plaintext header", pullPairing.contains("482910"))
                 assertEquals("pull_overwrite", pullReq.getHeader(CardSyncClient.HEADER_MODE))
 
                 // Confirmed PUSH_OVERWRITE sends X-CardStep-Mode: push_overwrite and keeps local DB intact
@@ -578,6 +580,9 @@ class CardBackupCryptoAndSyncTest {
                 assertEquals(SyncOverwriteDirection.PUSH_OVERWRITE, pushRes.direction)
                 assertNull(pushRes.preOverwriteBackupPath)
                 val pushReq = server.takeRequest()
+                val pushPairing = requireNotNull(pushReq.getHeader(CardSyncClient.HEADER_PAIRING))
+                assertTrue(pushPairing.matches(Regex("^v2\\.[0-9a-f]{32}\\.[0-9a-f]{64}$")))
+                assertFalse(pushPairing.contains("482910"))
                 assertEquals("push_overwrite", pushReq.getHeader(CardSyncClient.HEADER_MODE))
             } finally {
                 server.shutdown()
@@ -956,6 +961,100 @@ class CardBackupCryptoAndSyncTest {
             } finally {
                 safDir.deleteRecursively()
             }
+
+            // 5. P1-04: Android WebDAV weak/no ETag without LOCK fails closed (no unconditional PUT), and LOCK+re-verify+PUT+UNLOCK succeeds
+            val noEtagServer = MockWebServer()
+            noEtagServer.enqueue(MockResponse().setResponseCode(200).addHeader("ETag", "W/\"weak\"").setBody(Buffer().write(remoteBlobV1)))
+            noEtagServer.enqueue(MockResponse().setResponseCode(405)) // LOCK unsupported
+            noEtagServer.start()
+            try {
+                val baseUrl = noEtagServer.url("/dav").toString()
+                val p = client.previewWebDavOverwrite(repo, baseUrl, "u", "p", "sync-pass-99", SyncOverwriteDirection.PUSH_OVERWRITE)
+                val err = assertThrows(CardSyncException::class.java) {
+                    client.executeWebDavOverwrite(
+                        repository = repo,
+                        deviceId = "android-1",
+                        baseUrl = baseUrl,
+                        username = "u",
+                        password = "p",
+                        syncPassphrase = "sync-pass-99",
+                        direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                        confirmedOverwrite = true,
+                        expectedRemoteExists = p.remoteExists,
+                        expectedRemoteEtag = p.remoteEtag,
+                        expectedRemoteSha256 = p.remoteContentSha256,
+                    )
+                }
+                assertEquals("REMOTE_CONFLICT", err.code)
+                assertEquals(2, noEtagServer.requestCount) // GET preview + LOCK 405; NO PUT!
+            } finally {
+                noEtagServer.shutdown()
+            }
+
+            val lockedServer = MockWebServer()
+            lockedServer.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(remoteBlobV1))) // preview GET (no ETag)
+            lockedServer.enqueue(MockResponse().setResponseCode(200).addHeader("Lock-Token", "<opaquelocktoken:and-1>").setBody("<D:prop/>")) // LOCK
+            lockedServer.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(remoteBlobV1))) // locked re-GET
+            lockedServer.enqueue(MockResponse().setResponseCode(204)) // PUT
+            lockedServer.enqueue(MockResponse().setResponseCode(204)) // UNLOCK
+            lockedServer.start()
+            try {
+                val baseUrl = lockedServer.url("/dav").toString()
+                val p = client.previewWebDavOverwrite(repo, baseUrl, "u", "p", "sync-pass-99", SyncOverwriteDirection.PUSH_OVERWRITE)
+                val res = client.executeWebDavOverwrite(
+                    repository = repo,
+                    deviceId = "android-1",
+                    baseUrl = baseUrl,
+                    username = "u",
+                    password = "p",
+                    syncPassphrase = "sync-pass-99",
+                    direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                    confirmedOverwrite = true,
+                    expectedRemoteExists = p.remoteExists,
+                    expectedRemoteEtag = p.remoteEtag,
+                    expectedRemoteSha256 = p.remoteContentSha256,
+                )
+                assertEquals(SyncOverwriteDirection.PUSH_OVERWRITE, res.direction)
+                assertEquals("GET", lockedServer.takeRequest().method)
+                assertEquals("LOCK", lockedServer.takeRequest().method)
+                assertEquals("GET", lockedServer.takeRequest().method)
+                val putReq = lockedServer.takeRequest()
+                assertEquals("PUT", putReq.method)
+                assertEquals("(<opaquelocktoken:and-1>)", putReq.getHeader("If"))
+                val unlockReq = lockedServer.takeRequest()
+                assertEquals("UNLOCK", unlockReq.method)
+                assertEquals("<opaquelocktoken:and-1>", unlockReq.getHeader("Lock-Token"))
+            } finally {
+                lockedServer.shutdown()
+            }
+
+            // 6. P1-05: Bound SAF content:// URI returning FileNotFoundException/null stream MUST fail closed with SAF_READ_FAILED
+            val missingContentStore = SafCloudSyncFileStore(
+                context = context,
+                uri = Uri.parse("content://io.github.suirinx.cardstep.missing/document/1"),
+            )
+            val safReadErr = assertThrows(CardSyncException::class.java) {
+                missingContentStore.readBytesOrNull()
+            }
+            assertEquals("SAF_READ_FAILED", safReadErr.code)
+
+            // 7. P1-07: Deterministic cross-platform LAN v2 auth header check
+            val fixedNonce = byteArrayOf(
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                0x88.toByte(), 0x99.toByte(), 0xaa.toByte(), 0xbb.toByte(),
+                0xcc.toByte(), 0xdd.toByte(), 0xee.toByte(), 0xff.toByte(),
+            )
+            val androidLanHeader = CardSyncClient.buildPairingAuthHeader(
+                code = "482910",
+                mode = "pull_overwrite",
+                encryptedBody = "cardstep-lan-golden-body".toByteArray(Charsets.UTF_8),
+                nonceOverride = fixedNonce,
+            )
+            assertEquals(
+                "v2.00112233445566778899aabbccddeeff.d472f122be43ff3155a48251953a87c4ddd8802732df5e42adaf4843436e3dd7",
+                androidLanHeader,
+            )
+            assertFalse(androidLanHeader.contains("482910"))
         } finally {
             repo.close()
         }

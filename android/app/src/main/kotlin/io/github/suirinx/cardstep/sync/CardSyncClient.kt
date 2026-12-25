@@ -20,7 +20,10 @@ import java.io.InputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.serialization.json.Json
 import okhttp3.Credentials
 import okhttp3.HttpUrl
@@ -143,25 +146,57 @@ class SafCloudSyncFileStore(
     override fun readBytesOrNull(): ByteArray? {
         if (uri.scheme.equals("file", ignoreCase = true)) {
             val file = resolveLocalFileForRead() ?: return null
-            if (!file.isFile || file.length() == 0L) return null
+            if (!file.exists()) return null
+            if (!file.isFile) {
+                throw CardSyncException("SAF_READ_FAILED", "Cloud sync path is not a regular file")
+            }
+            if (file.length() == 0L) return null
             if (file.length() > CardBackupCrypto.MAX_SYNC_PAYLOAD_BYTES) {
                 throw CardSyncException("PAYLOAD_TOO_LARGE", "Cloud sync file exceeds 32 MiB limit")
             }
-            return file.readBytes()
+            return try {
+                file.readBytes()
+            } catch (e: IOException) {
+                throw CardSyncException("SAF_READ_FAILED", "Unable to read local cloud sync file", e)
+            }
         }
 
+        val isTree = DocumentsContract.isTreeUri(uri)
         val docUri = resolveReadableDocumentUri() ?: return null
+        // P1-05: Once a document URI is bound (single doc) or located inside a tree, ANY open/read
+        // failure (including FileNotFoundException or null stream) MUST fail closed — NEVER treat it
+        // as "remote does not exist" which could truncate an existing sync file on subsequent push.
         val stream = try {
             context.contentResolver.openInputStream(docUri)
-        } catch (_: FileNotFoundException) {
-            return null
+        } catch (e: FileNotFoundException) {
+            throw CardSyncException("SAF_READ_FAILED", "Bound cloud sync document could not be opened; please re-bind", e)
         } catch (e: SecurityException) {
             throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud file permission expired; please re-bind", e)
         } catch (e: Exception) {
             throw CardSyncException("SAF_READ_FAILED", "Unable to open cloud sync file", e)
-        } ?: return null
+        } ?: throw CardSyncException("SAF_READ_FAILED", "Cloud provider returned null input stream")
 
-        return stream.use { readBoundedBytes(it) }.takeIf { it.isNotEmpty() }
+        val bytes = try {
+            stream.use { readBoundedBytes(it) }
+        } catch (e: CardSyncException) {
+            throw e
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_READ_FAILED", "Failed reading cloud sync file", e)
+        }
+
+        if (bytes.isEmpty()) {
+            val declaredSize = queryDocumentSizeOrNull(docUri)
+            // Only an explicitly confirmed 0-byte newly created single document (ACTION_CREATE_DOCUMENT)
+            // may be treated as uninitialized; empty reads on unknown/non-zero or tree files fail closed.
+            if (!isTree && declaredSize == 0L) {
+                return null
+            }
+            throw CardSyncException(
+                "SAF_READ_FAILED",
+                "Cloud provider returned empty stream for bound sync document (declared size=$declaredSize)",
+            )
+        }
+        return bytes
     }
 
     override fun writeBytes(bytes: ByteArray) {
@@ -290,9 +325,30 @@ class SafCloudSyncFileStore(
         return File(existingSubdir, targetFileName)
     }
 
+    private fun queryDocumentSizeOrNull(docUri: Uri): Long? = runCatching {
+        context.contentResolver.query(
+            docUri,
+            arrayOf(OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (idx >= 0 && cursor.moveToFirst() && !cursor.isNull(idx)) {
+                cursor.getLong(idx).takeIf { it >= 0L }
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
+
     private fun resolveReadableDocumentUri(): Uri? {
         if (!DocumentsContract.isTreeUri(uri)) return uri
-        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
+        val rootDocId = try {
+            DocumentsContract.getTreeDocumentId(uri)
+        } catch (e: Exception) {
+            throw CardSyncException("SAF_READ_FAILED", "Invalid or expired cloud folder tree URI", e)
+        } ?: throw CardSyncException("SAF_READ_FAILED", "Cloud folder tree document ID is missing")
         findChildEntryInTree(uri, rootDocId, targetFileName, requireDir = false)?.let { directDocId ->
             return DocumentsContract.buildDocumentUriUsingTree(uri, directDocId)
         }
@@ -942,59 +998,83 @@ class CardSyncClient(
 
         return when (direction) {
             SyncOverwriteDirection.PUSH_OVERWRITE -> {
-                if (expectedRemoteExists != null && expectedRemoteEtag.isNullOrBlank()) {
-                    val current = fetchWebDavObject(targetUrl, authHeader)
-                    val currentExists = current != null
-                    if (currentExists != expectedRemoteExists) {
-                        throw CardSyncException(
-                            "REMOTE_CONFLICT",
-                            "Remote WebDAV file existence changed since preview; preview again before overwriting",
-                        )
-                    }
-                    if (expectedRemoteExists && expectedRemoteSha256 != null && current != null) {
-                        if (sha256Hex(current.bytes) != expectedRemoteSha256) {
+                var acquiredLockToken: String? = null
+                try {
+                    if (expectedRemoteExists == false) {
+                        val current = fetchWebDavObject(targetUrl, authHeader)
+                        if (current != null) {
+                            throw CardSyncException(
+                                "REMOTE_CONFLICT",
+                                "Remote WebDAV file was created after preview; preview again before overwriting",
+                            )
+                        }
+                    } else if (expectedRemoteExists == true && !isStrongEtag(expectedRemoteEtag)) {
+                        // P1-04: Remote exists without a strong ETag (missing or weak W/ ETag).
+                        // NEVER perform an unsafe unconditional PUT — require an exclusive RFC 4918 LOCK
+                        // and re-verify content hash under lock, or fail closed.
+                        val lockToken = acquireWebDavLock(targetUrl, authHeader)
+                            ?: throw CardSyncException(
+                                "REMOTE_CONFLICT",
+                                "Remote WebDAV server did not provide a strong ETag or exclusive LOCK; refusing unsafe unconditional overwrite",
+                            )
+                        acquiredLockToken = lockToken
+                        val current = fetchWebDavObject(targetUrl, authHeader)
+                        if (current == null) {
+                            throw CardSyncException(
+                                "REMOTE_CONFLICT",
+                                "Remote WebDAV file was deleted after preview; preview again before overwriting",
+                            )
+                        }
+                        if (expectedRemoteSha256 != null && sha256Hex(current.bytes) != expectedRemoteSha256) {
                             throw CardSyncException(
                                 "REMOTE_CONFLICT",
                                 "Remote WebDAV content changed since preview; preview again before overwriting",
                             )
                         }
                     }
-                }
-                val localEnvelope = repository.exportSyncEnvelope(deviceId)
-                val encryptedOut = encryptEnvelope(localEnvelope, syncPassphrase)
-                var created = false
-                executeWithRetry {
-                    val putBuilder = Request.Builder()
-                        .url(targetUrl)
-                        .put(encryptedOut.toRequestBody(OCTET_STREAM))
-                    if (authHeader != null) putBuilder.header("Authorization", authHeader)
-                    if (expectedRemoteExists == false) {
-                        putBuilder.header("If-None-Match", "*")
-                    } else if (expectedRemoteExists == true && !expectedRemoteEtag.isNullOrBlank()) {
-                        putBuilder.header("If-Match", expectedRemoteEtag)
-                    }
-                    httpClient.newCall(putBuilder.build()).execute().use { res ->
-                        when (res.code) {
-                            201 -> created = true
-                            in 200..299 -> Unit
-                            412 -> throw CardSyncException(
-                                "REMOTE_CONFLICT",
-                                "Remote WebDAV file changed since preview (412)",
-                            )
-                            401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
-                            423, 503 -> throw RetryableHttpException(res.code)
-                            else -> throw CardSyncException("HTTP_${res.code}", "WebDAV PUT failed with HTTP ${res.code}")
+
+                    val localEnvelope = repository.exportSyncEnvelope(deviceId)
+                    val encryptedOut = encryptEnvelope(localEnvelope, syncPassphrase)
+                    var created = false
+                    executeWithRetry {
+                        val putBuilder = Request.Builder()
+                            .url(targetUrl)
+                            .put(encryptedOut.toRequestBody(OCTET_STREAM))
+                        if (authHeader != null) putBuilder.header("Authorization", authHeader)
+                        if (expectedRemoteExists == false) {
+                            putBuilder.header("If-None-Match", "*")
+                        } else if (expectedRemoteExists == true && isStrongEtag(expectedRemoteEtag)) {
+                            putBuilder.header("If-Match", expectedRemoteEtag!!)
+                        } else if (acquiredLockToken != null) {
+                            putBuilder.header("If", "(<$acquiredLockToken>)")
+                        }
+                        httpClient.newCall(putBuilder.build()).execute().use { res ->
+                            when (res.code) {
+                                201 -> created = true
+                                in 200..299 -> Unit
+                                412 -> throw CardSyncException(
+                                    "REMOTE_CONFLICT",
+                                    "Remote WebDAV file changed since preview (412)",
+                                )
+                                401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
+                                423, 503 -> throw RetryableHttpException(res.code)
+                                else -> throw CardSyncException("HTTP_${res.code}", "WebDAV PUT failed with HTTP ${res.code}")
+                            }
                         }
                     }
+                    SyncOutcome(
+                        cardsCount = localEnvelope.cards.size,
+                        statementsCount = localEnvelope.statements.size,
+                        transactionsCount = localEnvelope.transactions.size,
+                        installmentsCount = localEnvelope.installments.size,
+                        remoteCreated = created,
+                        direction = SyncOverwriteDirection.PUSH_OVERWRITE,
+                    )
+                } finally {
+                    acquiredLockToken?.let { token ->
+                        runCatching { releaseWebDavLock(targetUrl, authHeader, token) }
+                    }
                 }
-                SyncOutcome(
-                    cardsCount = localEnvelope.cards.size,
-                    statementsCount = localEnvelope.statements.size,
-                    transactionsCount = localEnvelope.transactions.size,
-                    installmentsCount = localEnvelope.installments.size,
-                    remoteCreated = created,
-                    direction = SyncOverwriteDirection.PUSH_OVERWRITE,
-                )
             }
 
             SyncOverwriteDirection.PULL_OVERWRITE -> {
@@ -1077,9 +1157,10 @@ class CardSyncClient(
             .addPathSegments("api/sync/v1/exchange")
             .build()
 
+        val pairingAuthHeader = buildPairingAuthHeader(target.code, direction.wireHeaderValue, requestBlob)
         val request = Request.Builder()
             .url(url)
-            .header(HEADER_PAIRING, target.code)
+            .header(HEADER_PAIRING, pairingAuthHeader)
             .header(HEADER_MODE, direction.wireHeaderValue)
             .post(requestBlob.toRequestBody(OCTET_STREAM))
             .build()
@@ -1150,6 +1231,53 @@ class CardSyncClient(
     // ---- Internal Helpers -------------------------------------------------------------------
 
     private data class RemoteObject(val bytes: ByteArray, val etag: String?)
+
+    private fun acquireWebDavLock(targetUrl: HttpUrl, authHeader: String?): String? {
+        val lockXml = """
+            <?xml version="1.0" encoding="utf-8" ?>
+            <D:lockinfo xmlns:D="DAV:">
+              <D:lockscope><D:exclusive/></D:lockscope>
+              <D:locktype><D:write/></D:locktype>
+            </D:lockinfo>
+        """.trimIndent()
+        var token: String? = null
+        executeWithRetry {
+            val reqBuilder = Request.Builder()
+                .url(targetUrl)
+                .method("LOCK", lockXml.toRequestBody("application/xml; charset=utf-8".toMediaType()))
+                .header("Depth", "0")
+                .header("Timeout", "Second-60")
+            if (authHeader != null) reqBuilder.header("Authorization", authHeader)
+            httpClient.newCall(reqBuilder.build()).execute().use { res ->
+                when (res.code) {
+                    in 200..299 -> {
+                        val hdr = res.header("Lock-Token")?.trim()?.trim('<', '>')
+                        if (!hdr.isNullOrBlank()) {
+                            token = hdr
+                        } else {
+                            val bodyText = res.body?.string().orEmpty()
+                            val match = Regex("<(?:[A-Za-z0-9_-]+:)?href>\\s*([^<\\s]+)\\s*</(?:[A-Za-z0-9_-]+:)?href>", RegexOption.IGNORE_CASE)
+                                .find(bodyText)
+                            token = match?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+                        }
+                    }
+                    401, 403 -> throw CardSyncException("AUTH_FAILED", "WebDAV authentication failed (${res.code})")
+                    423, 503 -> throw RetryableHttpException(res.code)
+                    else -> token = null
+                }
+            }
+        }
+        return token
+    }
+
+    private fun releaseWebDavLock(targetUrl: HttpUrl, authHeader: String?, lockToken: String) {
+        val reqBuilder = Request.Builder()
+            .url(targetUrl)
+            .method("UNLOCK", null)
+            .header("Lock-Token", "<$lockToken>")
+        if (authHeader != null) reqBuilder.header("Authorization", authHeader)
+        httpClient.newCall(reqBuilder.build()).execute().use { /* best-effort unlock */ }
+    }
 
     private fun fetchWebDavObject(targetUrl: HttpUrl, authHeader: String?): RemoteObject? {
         var result: RemoteObject? = null
@@ -1254,13 +1382,46 @@ class CardSyncClient(
         const val WEBDAV_OBJECT_NAME = SYNC_OBJECT_NAME
         const val HEADER_PAIRING = "X-CardStep-Pairing"
         const val HEADER_MODE = "X-CardStep-Mode"
+        const val LAN_AUTH_HKDF_INFO = "cardstep-v1-lan-auth-key"
         const val ERROR_OVERWRITE_CONFIRMATION_REQUIRED = "OVERWRITE_CONFIRMATION_REQUIRED"
 
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
         private val PAIRING_CODE_REGEX = Regex("^\\d{6}$")
+        private val LAN_AUTH_RNG = SecureRandom()
+
+        fun isStrongEtag(etag: String?): Boolean {
+            if (etag == null) return false
+            val t = etag.trim()
+            return t.isNotEmpty() && !t.startsWith("W/", ignoreCase = true)
+        }
+
+        private fun toHexLower(bytes: ByteArray): String =
+            bytes.joinToString("") { "%02x".format(it) }
 
         private fun sha256Hex(bytes: ByteArray): String =
-            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            toHexLower(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+        /**
+         * Derives a per-request `v2.<nonceHex>.<macHex>` LAN auth header using scrypt+HKDF+HMAC-SHA256
+         * bound to [mode] and SHA-256([encryptedBody]) so the raw pairing code never travels in plaintext.
+         */
+        fun buildPairingAuthHeader(
+            code: String,
+            mode: String,
+            encryptedBody: ByteArray,
+            nonceOverride: ByteArray? = null,
+        ): String {
+            val nonce = nonceOverride ?: ByteArray(16).also { LAN_AUTH_RNG.nextBytes(it) }
+            require(nonce.size == 16) { "LAN auth nonce must be 16 bytes" }
+            val authKey = CardBackupCrypto.deriveKey(code, nonce, LAN_AUTH_HKDF_INFO)
+            val bodySha256 = sha256Hex(encryptedBody)
+            val mac = Mac.getInstance("HmacSHA256").apply {
+                init(SecretKeySpec(authKey, "HmacSHA256"))
+            }
+            val proof = mac.doFinal("cardstep-lan-v2|$mode|$bodySha256".toByteArray(Charsets.UTF_8))
+            authKey.fill(0)
+            return "v2.${toHexLower(nonce)}.${toHexLower(proof)}"
+        }
 
         fun requireConfirmedOverwrite(confirmedOverwrite: Boolean) {
             if (!confirmedOverwrite) {

@@ -1,8 +1,9 @@
 // Ephemeral LAN Wi-Fi Direct overwrite sync server & peer exchange client (docs/CARDSTEP_V1_CONTRACT.md §5).
-import { randomInt, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, hkdf, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
+import { promisify } from 'node:util'
 import { generateQrMatrix } from '../../../shared/engine/qrMatrix'
 import { validateEnvelope } from '../../../shared/engine/syncMergeEngine'
 import type {
@@ -13,19 +14,68 @@ import type {
   SyncOverwriteDirection,
   SyncReport
 } from '../../../shared/types'
-import { decryptSyncJson, encryptSyncJson, isServiceError, ServiceError } from '../crypto/envelopeCrypto'
+import {
+  decryptSyncJson,
+  deriveMasterKey,
+  encryptSyncJson,
+  isServiceError,
+  ServiceError
+} from '../crypto/envelopeCrypto'
 import type { PreOverwriteBackupFn, SyncDataPort } from '../ports'
 import type { FetchFn } from './webdavSync'
+
+const hkdfAsync = promisify(hkdf)
 
 export const LAN_SYNC_PATH = '/api/sync/v1/exchange'
 export const LAN_PAIRING_HEADER = 'X-CardStep-Pairing'
 export const LAN_MODE_HEADER = 'X-CardStep-Mode'
+export const LAN_AUTH_HKDF_INFO = 'cardstep-v1-lan-auth-key'
+export const LAN_PAIRING_AUTH_RE = /^v2\.([0-9a-f]{32})\.([0-9a-f]{64})$/
 export const LAN_MAX_BODY_BYTES = 32 * 1024 * 1024
 export const LAN_DEFAULT_TTL_MS = 5 * 60 * 1000
 export const LAN_MAX_FAILED_ATTEMPTS = 5
 export const LAN_DEFAULT_TIMEOUT_MS = 30_000
 const LAN_SERVER_HEADERS_TIMEOUT_MS = 15_000
 const LAN_SERVER_REQUEST_TIMEOUT_MS = 60_000
+
+/**
+ * Derives a per-request scrypt+HKDF+HMAC-SHA256 authentication token (`v2.<nonceHex>.<macHex>`)
+ * bound to the exact mode header and encrypted body SHA-256 so the raw pairing code NEVER crosses
+ * the plaintext HTTP wire and passive observers cannot cheaply offline-brute-force the header.
+ */
+export async function buildLanPairingAuthHeader(
+  code: string,
+  mode: string,
+  encryptedBody: Uint8Array,
+  nonceOverride?: Buffer
+): Promise<string> {
+  const nonce = nonceOverride ?? randomBytes(16)
+  if (nonce.length !== 16) {
+    throw new ServiceError('VALIDATION_ERROR', 'LAN auth nonce must be 16 bytes')
+  }
+  const masterKey = await deriveMasterKey(code, nonce)
+  const authKey = Buffer.from(
+    await hkdfAsync('sha256', masterKey, nonce, Buffer.from(LAN_AUTH_HKDF_INFO, 'utf8'), 32)
+  )
+  const bodySha256 = createHash('sha256').update(encryptedBody).digest('hex')
+  const macHex = createHmac('sha256', authKey)
+    .update(`cardstep-lan-v2|${mode}|${bodySha256}`, 'utf8')
+    .digest('hex')
+  return `v2.${nonce.toString('hex')}.${macHex}`
+}
+
+export async function verifyLanPairingAuthHeader(
+  headerValue: string,
+  expectedCode: string,
+  mode: string,
+  encryptedBody: Uint8Array
+): Promise<boolean> {
+  const match = LAN_PAIRING_AUTH_RE.exec(headerValue.trim())
+  if (!match) return false
+  const nonce = Buffer.from(match[1], 'hex')
+  const expectedHeader = await buildLanPairingAuthHeader(expectedCode, mode, encryptedBody, nonce)
+  return constantTimeEquals(headerValue.trim(), expectedHeader)
+}
 
 export interface LanSyncServerOptions {
   /** Interface address to bind the HTTP server to (defaults to '0.0.0.0'). */
@@ -360,15 +410,16 @@ export class LanSyncServer {
       return
     }
 
+    // P1-07: Reject missing or legacy raw-code X-CardStep-Pairing headers immediately before reading body.
     const pairingHeader = req.headers[LAN_PAIRING_HEADER.toLowerCase()]
-    if (typeof pairingHeader !== 'string' || !constantTimeEquals(pairingHeader, session.code)) {
+    if (typeof pairingHeader !== 'string' || !LAN_PAIRING_AUTH_RE.test(pairingHeader.trim())) {
       this.recordAuthFailure(res)
       return
     }
 
     const rawModeHeader = req.headers[LAN_MODE_HEADER.toLowerCase()]
-    const modeHeaderStr = typeof rawModeHeader === 'string' ? rawModeHeader : undefined
-    const modeCheck = isPeerModeCompatible(session.mode, modeHeaderStr)
+    const modeHeaderStr = typeof rawModeHeader === 'string' ? rawModeHeader.trim() : ''
+    const modeCheck = isPeerModeCompatible(session.mode, modeHeaderStr || undefined)
     if (!modeCheck.ok) {
       sendPlain(res, modeCheck.status, modeCheck.reason)
       return
@@ -411,6 +462,12 @@ export class LanSyncServer {
         this.emitStatus({ state: 'expired' })
         void this.closeServerOnly()
         sendPlain(res, 401, 'Session expired')
+        return
+      }
+
+      const authValid = await verifyLanPairingAuthHeader(pairingHeader, session.code, modeHeaderStr, body)
+      if (!authValid) {
+        this.recordAuthFailure(res)
         return
       }
 
@@ -511,6 +568,7 @@ export async function exchangeWithLanPeer(
     parsed.pathname = LAN_SYNC_PATH
   }
   const encrypted = await encryptSyncJson(envelope, code)
+  const pairingAuthHeader = await buildLanPairingAuthHeader(code, mode, encrypted)
 
   let res: Response
   try {
@@ -518,7 +576,7 @@ export async function exchangeWithLanPeer(
       method: 'POST',
       headers: {
         'Content-Type': 'application/octet-stream',
-        [LAN_PAIRING_HEADER]: code,
+        [LAN_PAIRING_HEADER]: pairingAuthHeader,
         [LAN_MODE_HEADER]: mode
       },
       body: new Uint8Array(encrypted),

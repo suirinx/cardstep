@@ -568,20 +568,23 @@ describe('webdavSync (Direct Overwrite Preview + Confirmed Execute)', () => {
     )
     expect(seenIfMatch).toBe('"etag-v1"')
 
-    // 2. Server without ETag: remote changes between preview and push -> pre-PUT verification aborts before PUT
-    let getCount = 0
+    // 2. P1-04: Server without strong ETag (missing or weak W/ ETag) and no LOCK support -> FAILS CLOSED (never sends unconditional PUT)
     let putCalled = false
-    const noEtagDriftFetch: FetchFn = async (_input, init) => {
+    const noEtagNoLockFetch: FetchFn = async (_input, init) => {
       const method = init?.method ?? 'GET'
       if (method === 'GET') {
-        getCount += 1
-        return new Response(new Uint8Array(getCount === 1 ? blobV1 : blobV2), { status: 200 })
+        return new Response(new Uint8Array(blobV1), { status: 200, headers: { ETag: 'W/"weak-v1"' } })
       }
-      putCalled = true
+      if (method === 'LOCK') {
+        return new Response(null, { status: 405 })
+      }
+      if (method === 'PUT') {
+        putCalled = true
+      }
       return new Response(null, { status: 204 })
     }
     const p2 = await previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
-      fetch: noEtagDriftFetch
+      fetch: noEtagNoLockFetch
     })
     await expectErrorCode(
       executeWebdavOverwrite(
@@ -590,11 +593,51 @@ describe('webdavSync (Direct Overwrite Preview + Confirmed Execute)', () => {
         { direction: 'push_overwrite', previewToken: p2.previewToken, confirmedOverwrite: true },
         tokenStore,
         createBackup,
-        { fetch: noEtagDriftFetch }
+        { fetch: noEtagNoLockFetch }
       ),
       'REMOTE_CONFLICT'
     )
     expect(putCalled).toBe(false)
+
+    // 2b. P1-04: Server without ETag WITH RFC 4918 LOCK -> acquires LOCK, re-verifies GET, PUTs with If:(<token>), UNLOCKs
+    const lockSeq: string[] = []
+    let seenIfHeader: string | null = null
+    let seenUnlockToken: string | null = null
+    const lockedPushFetch: FetchFn = async (_input, init) => {
+      const method = init?.method ?? 'GET'
+      lockSeq.push(method)
+      if (method === 'GET') return new Response(new Uint8Array(blobV1), { status: 200 })
+      if (method === 'LOCK') {
+        return new Response('<D:prop xmlns:D="DAV:"/>', {
+          status: 200,
+          headers: { 'Lock-Token': '<opaquelocktoken:abc-123>' }
+        })
+      }
+      if (method === 'PUT') {
+        seenIfHeader = new Headers(init?.headers).get('if')
+        return new Response(null, { status: 204 })
+      }
+      if (method === 'UNLOCK') {
+        seenUnlockToken = new Headers(init?.headers).get('lock-token')
+        return new Response(null, { status: 204 })
+      }
+      return new Response(null, { status: 500 })
+    }
+    const p2b = await previewWebdavOverwrite(port, BASE_CREDS, 'push_overwrite', tokenStore, {
+      fetch: lockedPushFetch
+    })
+    const lockedRes = await executeWebdavOverwrite(
+      port,
+      BASE_CREDS,
+      { direction: 'push_overwrite', previewToken: p2b.previewToken, confirmedOverwrite: true },
+      tokenStore,
+      createBackup,
+      { fetch: lockedPushFetch }
+    )
+    expect(lockedRes.pushed).toBe(true)
+    expect(lockSeq).toEqual(['GET', 'LOCK', 'GET', 'PUT', 'UNLOCK'])
+    expect(seenIfHeader).toBe('(<opaquelocktoken:abc-123>)')
+    expect(seenUnlockToken).toBe('<opaquelocktoken:abc-123>')
 
     // 3. pull_overwrite aborts with REMOTE_CONFLICT BEFORE backup/replace when remote changes after preview
     let pullBackupCalls = 0

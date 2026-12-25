@@ -71,9 +71,17 @@ export const IV_LEN = 12
 export const TAG_LEN = 16
 export const MAX_HEADER_LEN = 64 * 1024
 export const STREAM_CHUNK = 64 * 1024
-/** Upper bound on gunzipped sync payloads (zip-bomb guard). */
+/** Upper bound on gunzipped sync JSON payloads (zip-bomb guard). */
 export const MAX_SYNC_PLAINTEXT = 256 * 1024 * 1024
+/** Default upper bound on streaming `.csbackup` SQLite payloads (aligned across export & restore). */
+export const MAX_BACKUP_PLAINTEXT = 512 * 1024 * 1024
+/** Upper bound for explicitly requested controlled recovery of legacy oversized `.csbackup` files. */
+export const MAX_LEGACY_BACKUP_RECOVERY_PLAINTEXT = 2 * 1024 * 1024 * 1024
 const SCRYPT_MAXMEM = 64 * 1024 * 1024
+
+export function defaultMaxPlaintextForKind(kind: EnvelopeKind): number {
+  return kind === 'backup' ? MAX_BACKUP_PLAINTEXT : MAX_SYNC_PLAINTEXT
+}
 
 export interface EnvelopeHeaderV1 {
   v: 1
@@ -335,8 +343,15 @@ export async function encryptFile(
   srcPath: string,
   destPath: string,
   passphrase: string,
-  overrides?: EncryptOverrides
+  overrides?: EncryptOverrides,
+  maxPlaintext: number = defaultMaxPlaintextForKind(kind)
 ): Promise<{ bytes: number }> {
+  const { size: srcSize } = await stat(srcPath)
+  if (srcSize > maxPlaintext) {
+    throw invalid(
+      `Source payload (${srcSize} bytes) exceeds maximum allowed size (${maxPlaintext} bytes)`
+    )
+  }
   const { salt, iv, createdAt } = resolveParams(overrides)
   const key = await deriveEnvelopeKey(kind, passphrase, salt)
   const prefix = encodePrefix(kind, buildHeader(salt, iv, createdAt))
@@ -412,7 +427,7 @@ export async function decryptFile(
   srcPath: string,
   destPath: string,
   passphrase: string,
-  maxPlaintext: number = MAX_SYNC_PLAINTEXT
+  maxPlaintext: number = defaultMaxPlaintextForKind(kind)
 ): Promise<{ bytes: number; header: EnvelopeHeaderV1 }> {
   const prefix = await readFilePrefix(kind, srcPath)
   const key = await deriveEnvelopeKey(kind, passphrase, prefix.salt)

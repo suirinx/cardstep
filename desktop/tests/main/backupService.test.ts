@@ -303,4 +303,35 @@ describe('backupService', () => {
     const exportEntries = await readdir(exportDir)
     expect(exportEntries).toEqual(['user-export.csbackup'])
   })
+
+  it('P1-06: aligns export/restore size caps so oversized export never replaces existing backup, and preserves controlled legacy recovery', async () => {
+    const dir = await makeTmpDir()
+    const livePath = join(dir, 'p106.db')
+    const destPath = join(dir, 'existing-good.csbackup')
+
+    const db = createSchemaDb(livePath, 'Good Existing Card')
+    const port = new TestBackupDbPort(livePath, db)
+
+    // Create a valid existing backup first
+    await exportBackup(port, 'backup-pass', destPath)
+    const existingBytesBefore = await readFile(destPath)
+
+    // Attempting to export a snapshot larger than maxPlaintextBytes MUST reject BEFORE touching destPath
+    await expectErrorCode(
+      exportBackup(port, 'backup-pass', destPath, { maxPlaintextBytes: 1024 }),
+      'INVALID_FILE'
+    )
+    const existingBytesAfter = await readFile(destPath)
+    expect(existingBytesAfter.equals(existingBytesBefore)).toBe(true)
+
+    // Default restore with a tighter limit rejects, while explicit allowOversizedLegacyRecovery succeeds
+    await expectErrorCode(
+      restoreBackup(port, 'backup-pass', destPath, { maxPlaintextBytes: 1024 }),
+      'INVALID_FILE'
+    )
+    const recovered = await restoreBackup(port, 'backup-pass', destPath, {
+      allowOversizedLegacyRecovery: true
+    })
+    expect(recovered.fileName).toBe('existing-good.csbackup')
+  })
 })

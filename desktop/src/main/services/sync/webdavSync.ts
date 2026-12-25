@@ -149,6 +149,29 @@ function normalizeHeader(res: Response, name: string): string | null {
   return val && val.length > 0 ? val : null
 }
 
+/** RFC 9110 §8.8.3: Only strong ETags (not starting with `W/`) are valid for conditional `If-Match` PUTs. */
+export function isStrongEtag(etag: string | null | undefined): etag is string {
+  if (!etag) return false
+  const trimmed = etag.trim()
+  return trimmed.length > 0 && !trimmed.startsWith('W/') && !trimmed.startsWith('w/')
+}
+
+const WEBDAV_LOCK_BODY = `<?xml version="1.0" encoding="utf-8" ?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+</D:lockinfo>`
+
+function extractLockToken(res: Response, xmlBody: string): string | null {
+  const hdr = normalizeHeader(res, 'lock-token')
+  if (hdr) {
+    const cleaned = hdr.replace(/^<|>$/g, '').trim()
+    if (cleaned.length > 0) return cleaned
+  }
+  const m = /<(?:[A-Za-z0-9_-]+:)?href>\s*([^<\s]+)\s*<\/(?:[A-Za-z0-9_-]+:)?href>/i.exec(xmlBody)
+  return m && m[1] ? m[1].trim() : null
+}
+
 function assertVersionMatches(
   expected: RemoteVersionBinding | undefined,
   actual: { exists: boolean; etag: string | null; contentSha256: string | null }
@@ -342,67 +365,126 @@ export async function executeWebdavOverwrite(
       ...authHeaders,
       'Content-Type': 'application/octet-stream'
     }
+    let acquiredLockToken: string | null = null
 
-    if (boundVersion) {
-      if (!boundVersion.remoteExists) {
-        putHeaders['If-None-Match'] = '*'
-      } else if (boundVersion.etag) {
-        putHeaders['If-Match'] = boundVersion.etag
-      }
-
-      // When the server did not supply an ETag (or to guard servers that ignore If-None-Match),
-      // re-verify the live remote object before overwriting.
-      if (!boundVersion.etag) {
-        const verifyRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
-        if (verifyRes.status === 404) {
-          assertVersionMatches(boundVersion, { exists: false, etag: null, contentSha256: null })
-        } else if (verifyRes.status === 200) {
-          const currentBuf = Buffer.from(await verifyRes.arrayBuffer())
-          assertVersionMatches(boundVersion, {
-            exists: true,
-            etag: normalizeHeader(verifyRes, 'etag'),
-            contentSha256: sha256Hex(currentBuf)
-          })
+    try {
+      if (boundVersion) {
+        if (!boundVersion.remoteExists) {
+          // Guard creation against concurrent upload by another device.
+          putHeaders['If-None-Match'] = '*'
+          const verifyRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
+          if (verifyRes.status === 200) {
+            throw new ServiceError(
+              'REMOTE_CONFLICT',
+              'Remote WebDAV file was created after preview; preview again before overwriting'
+            )
+          }
+          if (verifyRes.status !== 404) {
+            throw new ServiceError('NETWORK_ERROR', `WebDAV pre-overwrite check failed with HTTP ${verifyRes.status}`)
+          }
+        } else if (isStrongEtag(boundVersion.etag)) {
+          // Atomic conditional overwrite via strong ETag.
+          putHeaders['If-Match'] = boundVersion.etag
         } else {
-          throw new ServiceError('NETWORK_ERROR', `WebDAV pre-overwrite check failed with HTTP ${verifyRes.status}`)
+          // P1-04: Remote exists without a strong ETag (missing or weak W/ ETag).
+          // NEVER fall back to an unsafe unconditional PUT! Acquire an exclusive RFC 4918 LOCK
+          // and re-verify the remote hash under lock, or fail closed if LOCK is unavailable.
+          const lockRes = await requestWithRetry(
+            objUrl,
+            {
+              method: 'LOCK',
+              headers: {
+                ...authHeaders,
+                Depth: '0',
+                Timeout: 'Second-60',
+                'Content-Type': 'application/xml; charset=utf-8'
+              },
+              body: WEBDAV_LOCK_BODY
+            },
+            resolved
+          )
+          if (lockRes.status < 200 || lockRes.status >= 300) {
+            throw new ServiceError(
+              'REMOTE_CONFLICT',
+              'Remote WebDAV server did not provide a strong ETag or exclusive LOCK; refusing unsafe unconditional overwrite'
+            )
+          }
+          const lockXml = await lockRes.text()
+          const lockToken = extractLockToken(lockRes, lockXml)
+          if (!lockToken) {
+            throw new ServiceError(
+              'REMOTE_CONFLICT',
+              'Remote WebDAV LOCK response omitted Lock-Token; refusing unsafe unconditional overwrite'
+            )
+          }
+          acquiredLockToken = lockToken
+          putHeaders['If'] = `(<${lockToken}>)`
+
+          const verifyRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
+          if (verifyRes.status === 404) {
+            assertVersionMatches(boundVersion, { exists: false, etag: null, contentSha256: null })
+          } else if (verifyRes.status === 200) {
+            const currentBuf = Buffer.from(await verifyRes.arrayBuffer())
+            assertVersionMatches(boundVersion, {
+              exists: true,
+              etag: normalizeHeader(verifyRes, 'etag'),
+              contentSha256: sha256Hex(currentBuf)
+            })
+          } else {
+            throw new ServiceError('NETWORK_ERROR', `WebDAV locked re-verification failed with HTTP ${verifyRes.status}`)
+          }
         }
       }
-    }
 
-    const local = port.exportEnvelope()
-    const encrypted = await encryptSyncJson(local, creds.passphrase)
-    const putRes = await requestWithRetry(
-      objUrl,
-      {
-        method: 'PUT',
-        headers: putHeaders,
-        body: new Uint8Array(encrypted)
-      },
-      resolved
-    )
-
-    if (putRes.status === 412) {
-      throw new ServiceError(
-        'REMOTE_CONFLICT',
-        'Remote WebDAV file changed since preview (HTTP 412); preview again before overwriting'
+      const local = port.exportEnvelope()
+      const encrypted = await encryptSyncJson(local, creds.passphrase)
+      const putRes = await requestWithRetry(
+        objUrl,
+        {
+          method: 'PUT',
+          headers: putHeaders,
+          body: new Uint8Array(encrypted)
+        },
+        resolved
       )
-    }
 
-    if (putRes.status === 200 || putRes.status === 201 || putRes.status === 204) {
-      return {
-        pulled: false,
-        pushed: true,
-        direction: 'push_overwrite',
-        cards: local.cards.length,
-        transactions: local.transactions.length,
-        statements: local.statements.length,
-        installments: local.installments.length,
-        backupFileName: null,
-        finishedAt: resolved.now().toISOString()
+      if (putRes.status === 412) {
+        throw new ServiceError(
+          'REMOTE_CONFLICT',
+          'Remote WebDAV file changed since preview (HTTP 412); preview again before overwriting'
+        )
+      }
+
+      if (putRes.status === 200 || putRes.status === 201 || putRes.status === 204) {
+        return {
+          pulled: false,
+          pushed: true,
+          direction: 'push_overwrite',
+          cards: local.cards.length,
+          transactions: local.transactions.length,
+          statements: local.statements.length,
+          installments: local.installments.length,
+          backupFileName: null,
+          finishedAt: resolved.now().toISOString()
+        }
+      }
+
+      throw new ServiceError('NETWORK_ERROR', `WebDAV PUT failed with HTTP ${putRes.status}`)
+    } finally {
+      if (acquiredLockToken) {
+        await requestWithRetry(
+          objUrl,
+          {
+            method: 'UNLOCK',
+            headers: {
+              ...authHeaders,
+              'Lock-Token': `<${acquiredLockToken}>`
+            }
+          },
+          resolved
+        ).catch(() => undefined)
       }
     }
-
-    throw new ServiceError('NETWORK_ERROR', `WebDAV PUT failed with HTTP ${putRes.status}`)
   }
 
   // pull_overwrite

@@ -360,6 +360,8 @@ export function mergeEnvelopes(
   b: CardStepSyncEnvelopeV1,
   meta: MergeMeta
 ): CardStepSyncEnvelopeV1 {
+  const validA = validateEnvelope(a)
+  const validB = validateEnvelope(b)
   // 1. Dismissals: union by dedupe_key, keeping the smaller dismissed_at
   const dismissalMap = new Map<string, ReminderDismissalRow>()
   const putDismissal = (row: ReminderDismissalRow): void => {
@@ -368,8 +370,8 @@ export function mergeEnvelopes(
       dismissalMap.set(row.dedupe_key, { ...row })
     }
   }
-  for (const d of a.dismissals) putDismissal(d)
-  for (const d of b.dismissals) putDismissal(d)
+  for (const d of validA.dismissals) putDismissal(d)
+  for (const d of validB.dismissals) putDismissal(d)
 
   const deletedCards = new Set<string>()
   const deletedStatements = new Set<string>()
@@ -385,12 +387,12 @@ export function mergeEnvelopes(
   }
 
   // 2. Credit cards: LWW by id, drop tombstoned cards
-  const cardMap = mergeById('credit_cards', a.cards, b.cards)
+  const cardMap = mergeById('credit_cards', validA.cards, validB.cards)
   for (const id of deletedCards) cardMap.delete(id)
   const survivingCardIds = new Set(cardMap.keys())
 
   // 3. Statements: LWW by id, drop orphaned/tombstoned, then dedupe (card_id, cycle_month)
-  const stmtById = mergeById('card_statements', a.statements, b.statements)
+  const stmtById = mergeById('card_statements', validA.statements, validB.statements)
   const stmtByCycle = new Map<string, CardStatementRow>()
   const statementRemap = new Map<string, string>()
 
@@ -426,7 +428,7 @@ export function mergeEnvelopes(
 
   // 4. Transactions: LWW by id (reversals have unique ids so they are always preserved),
   //    drop orphaned cards, remap statement_id cleanly
-  const txMap = mergeById('card_transactions', a.transactions, b.transactions)
+  const txMap = mergeById('card_transactions', validA.transactions, validB.transactions)
   const survivingTxIds = new Set<string>()
   for (const [id, tx] of txMap) {
     if (!survivingCardIds.has(tx.card_id)) {
@@ -447,7 +449,7 @@ export function mergeEnvelopes(
     .sort((x, y) => cmpStr(x.id, y.id))
 
   // 5. Installments: LWW by id, drop orphaned or tombstoned
-  const instMap = mergeById('installment_plans', a.installments, b.installments)
+  const instMap = mergeById('installment_plans', validA.installments, validB.installments)
   const mergedInstallments: InstallmentPlanRow[] = [...instMap.values()]
     .filter((i) => survivingCardIds.has(i.card_id) && !deletedInstallments.has(i.id))
     .sort((x, y) => cmpStr(x.id, y.id))
