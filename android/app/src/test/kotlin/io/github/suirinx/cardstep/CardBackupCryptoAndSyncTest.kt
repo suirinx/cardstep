@@ -1,8 +1,14 @@
 package io.github.suirinx.cardstep
 
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.ProviderInfo
+import android.database.Cursor
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import androidx.test.core.app.ApplicationProvider
+import org.robolectric.shadows.ShadowContentResolver
 import io.github.suirinx.cardstep.crypto.CardBackupCrypto
 import io.github.suirinx.cardstep.crypto.CardCryptoException
 import io.github.suirinx.cardstep.crypto.InMemorySecretCipher
@@ -869,6 +875,108 @@ class CardBackupCryptoAndSyncTest {
             assertArrayEquals(shorter, store.readBytesOrNull())
         } finally {
             rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p1_04_safFallbackWriteDetectsNonTruncatingProviderAndAcceptsTruncatingLegacyProvider() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val backingDir = kotlin.io.path.createTempDirectory("saf-fallback-").toFile()
+        val authority = "io.github.suirinx.cardstep.test.saf.fallback"
+        var storedBytes = ByteArray(4096) { 0x5A }
+        var providerTruncatesOnFallback = false
+        val seekableFile = File(backingDir, "seekable.enc").apply { writeBytes(ByteArray(4096) { 0x5A }) }
+
+        val provider = object : ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?,
+            ): Cursor? = null
+            override fun getType(uri: Uri): String = "application/octet-stream"
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+                if (mode == "wt" || mode == "rwt") {
+                    throw UnsupportedOperationException("Legacy SAF provider does not support $mode")
+                }
+                if (uri.lastPathSegment == "seekable.enc") {
+                    return if (mode.startsWith("r")) {
+                        ParcelFileDescriptor.open(seekableFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    } else {
+                        // Intentionally omit MODE_TRUNCATE to prove FileChannel.truncate trims trailing bytes
+                        ParcelFileDescriptor.open(seekableFile, ParcelFileDescriptor.MODE_READ_WRITE)
+                    }
+                }
+                if (mode.startsWith("r")) {
+                    val snapshot = File(backingDir, "read-snap.bin").apply { writeBytes(storedBytes) }
+                    return ParcelFileDescriptor.open(snapshot, ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+                val pipe = ParcelFileDescriptor.createPipe()
+                val readerThread = Thread {
+                    ParcelFileDescriptor.AutoCloseInputStream(pipe[0]).use { input ->
+                        val written = input.readBytes()
+                        if (providerTruncatesOnFallback) {
+                            storedBytes = written
+                        } else {
+                            // Simulate broken non-truncating provider overwriting prefix only, leaving stale tail!
+                            val merged = if (written.size >= storedBytes.size) written else storedBytes.copyOf()
+                            System.arraycopy(written, 0, merged, 0, written.size)
+                            storedBytes = merged
+                        }
+                    }
+                }
+                readerThread.start()
+                // Wrap write FD so close() waits for readerThread to finish updating storedBytes
+                return object : ParcelFileDescriptor(pipe[1]) {
+                    override fun close() {
+                        super.close()
+                        readerThread.join(5_000)
+                    }
+                }
+            }
+        }
+        val providerInfo = ProviderInfo().apply {
+            this.authority = authority
+            exported = true
+            grantUriPermissions = true
+        }
+        provider.attachInfo(context, providerInfo)
+        ShadowContentResolver.registerProviderInternal(authority, provider)
+
+        try {
+            val shorter = ByteArray(128) { 0x2B }
+            val pipeUri = Uri.parse("content://$authority/sync.enc")
+            val pipeStore = SafCloudSyncFileStore(context, pipeUri, label = "legacy-saf")
+
+            // 1. Non-truncating fallback provider leaving stale tail MUST fail with SAF_WRITE_FAILED
+            providerTruncatesOnFallback = false
+            val err = assertThrows(CardSyncException::class.java) {
+                pipeStore.writeBytes(shorter)
+            }
+            assertEquals("SAF_WRITE_FAILED", err.code)
+
+            // 2. Legacy fallback provider that truncates cleanly MUST succeed
+            providerTruncatesOnFallback = true
+            pipeStore.writeBytes(shorter)
+            assertArrayEquals(shorter, pipeStore.readBytesOrNull())
+
+            // 3. Seekable fallback FD opened without MODE_TRUNCATE MUST be truncated via FileChannel.truncate
+            val seekableStore = SafCloudSyncFileStore(
+                context,
+                Uri.parse("content://$authority/seekable.enc"),
+                label = "seekable-saf",
+            )
+            seekableStore.writeBytes(shorter)
+            assertEquals(128L, seekableFile.length())
+            assertArrayEquals(shorter, seekableStore.readBytesOrNull())
+        } finally {
+            backingDir.deleteRecursively()
         }
     }
 }

@@ -176,6 +176,12 @@ class SafCloudSyncFileStore(
                     tmp.copyTo(file, overwrite = true)
                     tmp.delete()
                 }
+                if (file.length() != bytes.size.toLong()) {
+                    throw CardSyncException(
+                        "SAF_WRITE_FAILED",
+                        "Local cloud sync file length mismatch after write (expected ${bytes.size}, got ${file.length()})",
+                    )
+                }
             } finally {
                 if (tmp.exists()) tmp.delete()
             }
@@ -183,6 +189,7 @@ class SafCloudSyncFileStore(
         }
 
         val docUri = resolveWritableDocumentUri()
+        var openedWithTruncateMode = true
         val output = try {
             // "wt" / "rwt" guarantees truncation so shorter payloads never leave trailing bytes on Android 10+.
             try {
@@ -191,16 +198,20 @@ class SafCloudSyncFileStore(
                 try {
                     context.contentResolver.openOutputStream(docUri, "rwt")
                 } catch (_: IllegalArgumentException) {
+                    openedWithTruncateMode = false
                     context.contentResolver.openOutputStream(docUri)
                 } catch (_: UnsupportedOperationException) {
+                    openedWithTruncateMode = false
                     context.contentResolver.openOutputStream(docUri)
                 }
             } catch (_: UnsupportedOperationException) {
                 try {
                     context.contentResolver.openOutputStream(docUri, "rwt")
                 } catch (_: IllegalArgumentException) {
+                    openedWithTruncateMode = false
                     context.contentResolver.openOutputStream(docUri)
                 } catch (_: UnsupportedOperationException) {
+                    openedWithTruncateMode = false
                     context.contentResolver.openOutputStream(docUri)
                 }
             }
@@ -218,14 +229,49 @@ class SafCloudSyncFileStore(
                 out.write(bytes)
                 out.flush()
                 if (out is FileOutputStream) {
-                    runCatching {
-                        out.channel.truncate(bytes.size.toLong())
-                        out.fd.sync()
+                    runCatching { out.channel.truncate(bytes.size.toLong()) }
+                    runCatching { out.fd.sync() }
+                    val observedSize = runCatching { out.channel.size() }.getOrNull()
+                    if (observedSize != null && observedSize != bytes.size.toLong()) {
+                        throw CardSyncException(
+                            "SAF_WRITE_FAILED",
+                            "Cloud sync file truncation failed (expected ${bytes.size} bytes, channel size=$observedSize)",
+                        )
                     }
                 }
             }
+        } catch (e: CardSyncException) {
+            throw e
         } catch (e: IOException) {
             throw CardSyncException("SAF_WRITE_FAILED", "Failed writing cloud sync file", e)
+        }
+
+        // P1-4: On legacy providers that reject "wt"/"rwt" and fall back to default openOutputStream(docUri),
+        // ALWAYS verify the persisted length/bytes after closing output (even if the provider handed back a
+        // proxy/pipe FileOutputStream whose local channel size doesn't reflect the remote/backing file length),
+        // so short ciphertext overwriting long ciphertext can NEVER leave trailing bytes and report success.
+        if (!openedWithTruncateMode) {
+            val verifyStream = try {
+                context.contentResolver.openInputStream(docUri)
+            } catch (e: SecurityException) {
+                throw CardSyncException("SAF_PERMISSION_DENIED", "Cloud read permission denied during write length check", e)
+            } catch (e: Exception) {
+                throw CardSyncException("SAF_WRITE_FAILED", "Unable to verify cloud sync file length after fallback write", e)
+            } ?: throw CardSyncException("SAF_WRITE_FAILED", "Cloud provider returned null stream during fallback write length check")
+
+            val writtenBytes = try {
+                verifyStream.use { readBoundedBytes(it) }
+            } catch (e: CardSyncException) {
+                throw e
+            } catch (e: Exception) {
+                throw CardSyncException("SAF_WRITE_FAILED", "Failed reading back cloud sync file after fallback write", e)
+            }
+            if (writtenBytes.size != bytes.size || !writtenBytes.contentEquals(bytes)) {
+                throw CardSyncException(
+                    "SAF_WRITE_FAILED",
+                    "Fallback cloud sync write was not truncated cleanly (expected ${bytes.size} bytes, got ${writtenBytes.size} bytes)",
+                )
+            }
         }
     }
 
