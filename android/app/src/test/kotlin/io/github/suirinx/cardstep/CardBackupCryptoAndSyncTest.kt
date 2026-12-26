@@ -8,6 +8,8 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.test.core.app.ApplicationProvider
+import java.io.FileOutputStream
+import java.nio.channels.FileChannel
 import org.robolectric.shadows.ShadowContentResolver
 import io.github.suirinx.cardstep.crypto.CardBackupCrypto
 import io.github.suirinx.cardstep.crypto.CardCryptoException
@@ -975,6 +977,37 @@ class CardBackupCryptoAndSyncTest {
             seekableStore.writeBytes(shorter)
             assertEquals(128L, seekableFile.length())
             assertArrayEquals(shorter, seekableStore.readBytesOrNull())
+
+            // 4. Proxy/pipe fallback provider whose FileOutputStream.channel.size()==0 before close MUST NOT fail early
+            // and MUST succeed when post-close read-back confirms exact persisted bytes!
+            storedBytes = ByteArray(4096) { 0x5A }
+            val emptyBacking = File(backingDir, "zero-size-channel.bin").apply { writeBytes(ByteArray(0)) }
+            val proxyZeroStore = SafCloudSyncFileStore(
+                context = context,
+                uri = Uri.parse("content://$authority/proxy-zero-size.enc"),
+                label = "proxy-zero-saf",
+                outputStreamOpener = { _, mode ->
+                    if (mode == "wt" || mode == "rwt") {
+                        throw UnsupportedOperationException("Legacy proxy SAF provider does not support $mode")
+                    }
+                    val buf = ByteArrayOutputStream()
+                    val raf = java.io.RandomAccessFile(emptyBacking, "rw")
+                    object : FileOutputStream(raf.fd) {
+                        override fun write(b: Int) { buf.write(b) }
+                        override fun write(b: ByteArray) { buf.write(b) }
+                        override fun write(b: ByteArray, off: Int, len: Int) { buf.write(b, off, len) }
+                        override fun flush() {}
+                        override fun getChannel(): FileChannel = raf.channel
+                        override fun close() {
+                            storedBytes = buf.toByteArray()
+                            runCatching { raf.close() }
+                            super.close()
+                        }
+                    }
+                },
+            )
+            proxyZeroStore.writeBytes(shorter)
+            assertArrayEquals(shorter, proxyZeroStore.readBytesOrNull())
         } finally {
             backingDir.deleteRecursively()
         }

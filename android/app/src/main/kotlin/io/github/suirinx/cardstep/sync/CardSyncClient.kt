@@ -17,6 +17,7 @@ import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
@@ -133,6 +134,7 @@ class SafCloudSyncFileStore(
     label: String? = null,
     private val targetFileName: String = CardSyncClient.SYNC_OBJECT_NAME,
     private val subdirName: String = CardSyncClient.CLOUD_SYNC_SUBDIR_NAME,
+    private val outputStreamOpener: ((Uri, String?) -> OutputStream?)? = null,
 ) : CloudSyncFileStore {
 
     override val displayLabel: String = label?.takeIf { it.isNotBlank() }
@@ -189,30 +191,39 @@ class SafCloudSyncFileStore(
         }
 
         val docUri = resolveWritableDocumentUri()
+        val openOut: (String?) -> OutputStream? = { mode ->
+            if (outputStreamOpener != null) {
+                outputStreamOpener.invoke(docUri, mode)
+            } else if (mode != null) {
+                context.contentResolver.openOutputStream(docUri, mode)
+            } else {
+                context.contentResolver.openOutputStream(docUri)
+            }
+        }
         var openedWithTruncateMode = true
         val output = try {
             // "wt" / "rwt" guarantees truncation so shorter payloads never leave trailing bytes on Android 10+.
             try {
-                context.contentResolver.openOutputStream(docUri, "wt")
+                openOut("wt")
             } catch (_: IllegalArgumentException) {
                 try {
-                    context.contentResolver.openOutputStream(docUri, "rwt")
+                    openOut("rwt")
                 } catch (_: IllegalArgumentException) {
                     openedWithTruncateMode = false
-                    context.contentResolver.openOutputStream(docUri)
+                    openOut(null)
                 } catch (_: UnsupportedOperationException) {
                     openedWithTruncateMode = false
-                    context.contentResolver.openOutputStream(docUri)
+                    openOut(null)
                 }
             } catch (_: UnsupportedOperationException) {
                 try {
-                    context.contentResolver.openOutputStream(docUri, "rwt")
+                    openOut("rwt")
                 } catch (_: IllegalArgumentException) {
                     openedWithTruncateMode = false
-                    context.contentResolver.openOutputStream(docUri)
+                    openOut(null)
                 } catch (_: UnsupportedOperationException) {
                     openedWithTruncateMode = false
-                    context.contentResolver.openOutputStream(docUri)
+                    openOut(null)
                 }
             }
         } catch (e: SecurityException) {
@@ -231,12 +242,16 @@ class SafCloudSyncFileStore(
                 if (out is FileOutputStream) {
                     runCatching { out.channel.truncate(bytes.size.toLong()) }
                     runCatching { out.fd.sync() }
-                    val observedSize = runCatching { out.channel.size() }.getOrNull()
-                    if (observedSize != null && observedSize != bytes.size.toLong()) {
-                        throw CardSyncException(
-                            "SAF_WRITE_FAILED",
-                            "Cloud sync file truncation failed (expected ${bytes.size} bytes, channel size=$observedSize)",
-                        )
+                    if (openedWithTruncateMode) {
+                        // Fail only if trailing bytes (> bytes.size) are positively observed;
+                        // proxy/pipe FDs may report size==0 before close.
+                        val observedSize = runCatching { out.channel.size() }.getOrNull()
+                        if (observedSize != null && observedSize > bytes.size.toLong()) {
+                            throw CardSyncException(
+                                "SAF_WRITE_FAILED",
+                                "Cloud sync file truncation failed (expected ${bytes.size} bytes, channel size=$observedSize)",
+                            )
+                        }
                     }
                 }
             }
@@ -247,9 +262,9 @@ class SafCloudSyncFileStore(
         }
 
         // P1-4: On legacy providers that reject "wt"/"rwt" and fall back to default openOutputStream(docUri),
-        // ALWAYS verify the persisted length/bytes after closing output (even if the provider handed back a
-        // proxy/pipe FileOutputStream whose local channel size doesn't reflect the remote/backing file length),
-        // so short ciphertext overwriting long ciphertext can NEVER leave trailing bytes and report success.
+        // rely on post-close read-back as the final verdict (do NOT throw prematurely if a proxy/pipe FD
+        // reports channel.size()==0 before close), so truncating legacy providers succeed while non-truncating
+        // providers leaving trailing bytes fail cleanly with SAF_WRITE_FAILED.
         if (!openedWithTruncateMode) {
             val verifyStream = try {
                 context.contentResolver.openInputStream(docUri)
