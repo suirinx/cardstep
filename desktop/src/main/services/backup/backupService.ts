@@ -1,18 +1,12 @@
 // Encrypted .csbackup export & fail-closed restore service (docs/CARDSTEP_V1_CONTRACT.md §4).
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
-import { copyFile, open, rename, rm, stat } from 'node:fs/promises'
+import { copyFile, open, rename, rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { REQUIRED_TABLES, SCHEMA_USER_VERSION } from '../../../shared/schema'
 import { MIN_PASSPHRASE_LENGTH } from '../../../shared/types'
-import {
-  decryptFile,
-  encryptFile,
-  MAX_BACKUP_PLAINTEXT,
-  MAX_LEGACY_BACKUP_RECOVERY_PLAINTEXT,
-  ServiceError
-} from '../crypto/envelopeCrypto'
+import { decryptFile, encryptFile, ServiceError } from '../crypto/envelopeCrypto'
 import type { BackupDbPort, PreOverwriteBackupResult } from '../ports'
 
 const SQLITE_HEADER_MAGIC = 'SQLite format 3\0'
@@ -20,8 +14,6 @@ const SQLITE_HEADER_MAGIC = 'SQLite format 3\0'
 export interface ExportBackupOptions {
   /** Private temp directory for staging plaintext SQLite snapshot (defaults to `<dirname(livePath)>/.backup-staging`). */
   tempDir?: string
-  /** Upper bound on plaintext SQLite snapshot bytes (defaults to `MAX_BACKUP_PLAINTEXT`, aligned with restore). */
-  maxPlaintextBytes?: number
 }
 
 export interface ExportBackupResult {
@@ -34,10 +26,6 @@ export interface RestoreBackupOptions {
   now?: () => Date
   /** Optional isolated directory for temporary decrypted candidate (defaults to live DB dir for atomic rename). */
   tempDir?: string
-  /** Optional override for maximum decompressed SQLite size (defaults to `MAX_BACKUP_PLAINTEXT`). */
-  maxPlaintextBytes?: number
-  /** Controlled recovery escape hatch for legacy oversized backups created before size caps (up to 2 GiB). */
-  allowOversizedLegacyRecovery?: boolean
 }
 
 export interface RestoreBackupResult {
@@ -238,20 +226,12 @@ export async function exportBackup(
       `Backup passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`
     )
   }
-  const maxPlaintext = opts?.maxPlaintextBytes ?? MAX_BACKUP_PLAINTEXT
   const privateStagingDir = opts?.tempDir ?? join(dirname(port.livePath()), '.backup-staging')
   mkdirSync(privateStagingDir, { recursive: true, mode: 0o700 })
   const snapshotPath = join(privateStagingDir, `.cardstep-snapshot-${randomUUID()}.sqlite`)
   try {
     port.snapshotTo(snapshotPath)
-    const { size: snapSize } = await stat(snapshotPath)
-    if (snapSize > maxPlaintext) {
-      throw new ServiceError(
-        'INVALID_FILE',
-        `Database snapshot (${snapSize} bytes) exceeds maximum restorable backup size (${maxPlaintext} bytes)`
-      )
-    }
-    const { bytes } = await encryptFile('backup', snapshotPath, destPath, passphrase, undefined, maxPlaintext)
+    const { bytes } = await encryptFile('backup', snapshotPath, destPath, passphrase)
     return { fileName: basename(destPath), bytes }
   } finally {
     await safeRm(snapshotPath)
@@ -279,12 +259,8 @@ export async function restoreBackup(
   const stagingDir = opts?.tempDir ?? dirname(livePath)
   const candidatePath = join(stagingDir, `.cardstep-restore-${randomUUID()}.sqlite`)
 
-  const maxPlaintext =
-    opts?.maxPlaintextBytes ??
-    (opts?.allowOversizedLegacyRecovery ? MAX_LEGACY_BACKUP_RECOVERY_PLAINTEXT : MAX_BACKUP_PLAINTEXT)
-
   try {
-    await decryptFile('backup', srcPath, candidatePath, passphrase, maxPlaintext)
+    await decryptFile('backup', srcPath, candidatePath, passphrase)
     await verifyCandidateDatabase(candidatePath)
 
     const stamp = formatStamp((opts?.now ?? (() => new Date()))())

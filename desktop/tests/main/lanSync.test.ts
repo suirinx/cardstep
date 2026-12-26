@@ -3,11 +3,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { encryptSyncJson, isServiceError } from '../../src/main/services/crypto/envelopeCrypto'
 import type { PreOverwriteBackupResult, SyncDataPort } from '../../src/main/services/ports'
 import {
-  buildLanPairingAuthHeader,
   exchangeWithLanPeer,
   LAN_MAX_BODY_BYTES,
   LAN_MODE_HEADER,
-  LAN_PAIRING_AUTH_RE,
   LAN_PAIRING_HEADER,
   LAN_SYNC_PATH,
   LanSyncServer,
@@ -262,13 +260,12 @@ describe('lanSync (Direct Overwrite Modes)', () => {
     const url = `http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`
     const wrongKeyBlob = await encryptSyncJson(makeEnvelope('android-dev', []), '000000')
 
-    // 4 bad header attempts (including legacy plaintext raw pairing code!) -> 401 each
+    // 4 bad header attempts -> 401 each
     for (let i = 0; i < 4; i += 1) {
-      const badHeader = i === 0 ? '654321' : '111111'
       const res = await fetch(url, {
         method: 'POST',
         headers: {
-          [LAN_PAIRING_HEADER]: badHeader,
+          [LAN_PAIRING_HEADER]: '111111',
           [LAN_MODE_HEADER]: 'pull_overwrite',
           'Content-Type': 'application/octet-stream'
         },
@@ -278,14 +275,11 @@ describe('lanSync (Direct Overwrite Modes)', () => {
     }
     expect(server.getStatus().state).toBe('waiting')
 
-    // 5th failure via valid v2 header + wrong GCM encryption key -> 401 and session closes
-    const validHeader = await buildLanPairingAuthHeader('654321', 'pull_overwrite', wrongKeyBlob)
-    expect(validHeader).toMatch(LAN_PAIRING_AUTH_RE)
-    expect(validHeader).not.toContain('654321')
+    // 5th failure via right header + wrong GCM encryption key -> 401 and session closes
     const fifth = await fetch(url, {
       method: 'POST',
       headers: {
-        [LAN_PAIRING_HEADER]: validHeader,
+        [LAN_PAIRING_HEADER]: '654321',
         [LAN_MODE_HEADER]: 'pull_overwrite',
         'Content-Type': 'application/octet-stream'
       },
@@ -299,62 +293,9 @@ describe('lanSync (Direct Overwrite Modes)', () => {
     await expect(
       fetch(url, {
         method: 'POST',
-        headers: { [LAN_PAIRING_HEADER]: validHeader }
+        headers: { [LAN_PAIRING_HEADER]: '654321' }
       })
     ).rejects.toThrow()
-  })
-
-  it('P1-07: never sends raw pairing code in plaintext header, rejects raw code / body tamper, and matches deterministic vector', async () => {
-    const fixedNonce = Buffer.from('00112233445566778899aabbccddeeff', 'hex')
-    const goldenHeader = await buildLanPairingAuthHeader(
-      '482910',
-      'pull_overwrite',
-      Buffer.from('cardstep-lan-golden-body', 'utf8'),
-      fixedNonce
-    )
-    expect(goldenHeader).toMatch(LAN_PAIRING_AUTH_RE)
-    expect(goldenHeader).not.toContain('482910')
-    expect(goldenHeader).toBe(
-      'v2.00112233445566778899aabbccddeeff.d472f122be43ff3155a48251953a87c4ddd8802732df5e42adaf4843436e3dd7'
-    )
-
-    const port = new MemorySyncPort('desktop-dev', makeEnvelope('desktop-dev', []))
-    const server = new LanSyncServer(port, {
-      bindHost: '127.0.0.1',
-      pickHost: () => '127.0.0.1',
-      generateCode: () => '482910'
-    })
-    activeServers.push(server)
-    const session = await server.start('send_overwrite')
-    const url = `http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`
-    const body = await encryptSyncJson(makeEnvelope('android-dev', []), session.code)
-
-    // Raw pairing code rejected with 401
-    const rawRes = await fetch(url, {
-      method: 'POST',
-      headers: {
-        [LAN_PAIRING_HEADER]: session.code,
-        [LAN_MODE_HEADER]: 'pull_overwrite',
-        'Content-Type': 'application/octet-stream'
-      },
-      body: new Uint8Array(body)
-    })
-    expect(rawRes.status).toBe(401)
-
-    // Header bound to pull_overwrite + original body rejected when body is tampered
-    const validHdr = await buildLanPairingAuthHeader(session.code, 'pull_overwrite', body)
-    const tamperedBody = Buffer.from(body)
-    tamperedBody[tamperedBody.length - 1] ^= 0xff
-    const tamperRes = await fetch(url, {
-      method: 'POST',
-      headers: {
-        [LAN_PAIRING_HEADER]: validHdr,
-        [LAN_MODE_HEADER]: 'pull_overwrite',
-        'Content-Type': 'application/octet-stream'
-      },
-      body: new Uint8Array(tamperedBody)
-    })
-    expect(tamperRes.status).toBe(401)
   })
 
   it('returns 401 when session TTL has expired and transitions to expired state', async () => {
@@ -393,12 +334,11 @@ describe('lanSync (Direct Overwrite Modes)', () => {
 
     const session = await server.start('send_overwrite')
     const badEnvelopeBlob = await encryptSyncJson({ schemaVersion: 999, appId: APP_ID }, session.code)
-    const authHeader = await buildLanPairingAuthHeader(session.code, 'pull_overwrite', badEnvelopeBlob)
 
     const res = await fetch(`http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`, {
       method: 'POST',
       headers: {
-        [LAN_PAIRING_HEADER]: authHeader,
+        [LAN_PAIRING_HEADER]: session.code,
         [LAN_MODE_HEADER]: 'pull_overwrite',
         'Content-Type': 'application/octet-stream'
       },
@@ -417,7 +357,6 @@ describe('lanSync (Direct Overwrite Modes)', () => {
     })
     activeServers.push(serverDefault)
     const s1 = await serverDefault.start('send_overwrite')
-    const hdr1 = await buildLanPairingAuthHeader(s1.code, 'pull_overwrite', Buffer.alloc(1))
 
     const status1 = await new Promise<number>((resolve, reject) => {
       const req = httpRequest(
@@ -427,7 +366,7 @@ describe('lanSync (Direct Overwrite Modes)', () => {
           path: LAN_SYNC_PATH,
           method: 'POST',
           headers: {
-            [LAN_PAIRING_HEADER]: hdr1,
+            [LAN_PAIRING_HEADER]: s1.code,
             [LAN_MODE_HEADER]: 'pull_overwrite',
             'Content-Type': 'application/octet-stream',
             'Content-Length': String(LAN_MAX_BODY_BYTES + 1)
@@ -451,7 +390,6 @@ describe('lanSync (Direct Overwrite Modes)', () => {
     })
     activeServers.push(serverSmall)
     const s2 = await serverSmall.start('send_overwrite')
-    const hdr2 = await buildLanPairingAuthHeader(s2.code, 'pull_overwrite', Buffer.alloc(1))
 
     const status2 = await new Promise<number>((resolve, reject) => {
       const req = httpRequest(
@@ -461,7 +399,7 @@ describe('lanSync (Direct Overwrite Modes)', () => {
           path: LAN_SYNC_PATH,
           method: 'POST',
           headers: {
-            [LAN_PAIRING_HEADER]: hdr2,
+            [LAN_PAIRING_HEADER]: s2.code,
             [LAN_MODE_HEADER]: 'pull_overwrite',
             'Content-Type': 'application/octet-stream',
             'Transfer-Encoding': 'chunked'
@@ -502,12 +440,11 @@ describe('lanSync (Direct Overwrite Modes)', () => {
 
     const session = await server.start('receive_overwrite')
     const blob = await encryptSyncJson(makeEnvelope('android-dev', []), session.code)
-    const authHeader = await buildLanPairingAuthHeader(session.code, 'push_overwrite', blob)
 
     const res = await fetch(`http://127.0.0.1:${session.port}${LAN_SYNC_PATH}`, {
       method: 'POST',
       headers: {
-        [LAN_PAIRING_HEADER]: authHeader,
+        [LAN_PAIRING_HEADER]: session.code,
         [LAN_MODE_HEADER]: 'push_overwrite',
         'Content-Type': 'application/octet-stream'
       },

@@ -8,7 +8,6 @@ import { CardStepRepository } from '../../src/main/db/repository'
 import { AppError, SqliteEngine } from '../../src/main/db/sqliteEngine'
 import {
   isTrustedFrameUrl,
-  isTrustedIpcSender,
   redactSensitiveLogText,
   SecurityGuard
 } from '../../src/main/security/guard'
@@ -727,17 +726,7 @@ describe('DeviceLockStore, SecurityGuard, Privacy Notifications & UpdateService'
     ).toBe(false)
   })
 
-  it('hardens IPC frame host/parent checks, IPC calendar date schemas, and UpdateService redirects/size caps', async () => {
-    const rendererPath = path.resolve('out/renderer/index.html')
-    const opts = { isPackaged: true, rendererHtmlPath: rendererPath }
-    const expectedFileUrl = new URL(`file:///${rendererPath.replace(/\\/g, '/').replace(/^\/+/, '')}`).toString()
-
-    // Remote SMB/UNC hostname on file:// rejected
-    expect(isTrustedFrameUrl(`file://attacker/${rendererPath.replace(/\\/g, '/').replace(/^\/+/, '')}`, opts)).toBe(false)
-    // Child iframe rejected; top-level renderer accepted
-    expect(isTrustedIpcSender({ url: expectedFileUrl, parent: { id: 1 } }, opts)).toBe(false)
-    expect(isTrustedIpcSender({ url: expectedFileUrl, parent: null }, opts)).toBe(true)
-
+  it('validates real calendar dates at IPC schemas (N04) and attaches request timeout to UpdateService', async () => {
     // Strict real calendar date validation at Zod IPC layer (N04)
     expect(
       txInputSchema.safeParse({
@@ -774,67 +763,14 @@ describe('DeviceLockStore, SecurityGuard, Privacy Notifications & UpdateService'
       }).success
     ).toBe(false)
 
-    // UpdateService: block untrusted redirect host, close html_url prefix, and enforce maxDownloadBytes
-    const dir = makeTempDir('cardstep-upd-sec-')
-    const payload = Buffer.from('A'.repeat(2048))
+    // UpdateService passes an AbortSignal timeout so hung sockets cannot block forever
+    const dir = makeTempDir('cardstep-upd-timeout-')
+    const seenSignals: Array<AbortSignal | null | undefined> = []
+    const payload = Buffer.from('cardstep-binary-payload')
     const payloadHash = crypto.createHash('sha256').update(payload).digest('hex')
 
-    const evilRedirectFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input)
-      expect(init?.redirect).toBe('manual')
-      expect(init?.signal).toBeInstanceOf(AbortSignal)
-      if (url.endsWith('/releases/latest')) {
-        return new Response(
-          JSON.stringify({
-            tag_name: 'v1.2.0',
-            html_url: 'https://github.com/suirinx/cardstep-evil/releases/tag/v1.2.0',
-            assets: [
-              {
-                name: 'CardStep-Setup-1.2.0.exe',
-                browser_download_url:
-                  'https://github.com/suirinx/cardstep/releases/download/v1.2.0/CardStep-Setup-1.2.0.exe',
-                size: payload.length
-              },
-              {
-                name: 'SHA256SUMS.txt',
-                browser_download_url:
-                  'https://github.com/suirinx/cardstep/releases/download/v1.2.0/SHA256SUMS.txt',
-                size: 100
-              }
-            ]
-          }),
-          { status: 200 }
-        )
-      }
-      if (url.endsWith('SHA256SUMS.txt')) {
-        return new Response(`${payloadHash}  CardStep-Setup-1.2.0.exe\n`, { status: 200 })
-      }
-      if (url.startsWith('https://github.com/suirinx/cardstep/releases/download/')) {
-        return new Response(null, {
-          status: 302,
-          headers: { Location: 'https://evil.attacker.example/CardStep-Setup-1.2.0.exe' }
-        })
-      }
-      return new Response(payload, { status: 200 })
-    }) as typeof fetch
-
-    const svcEvil = new UpdateService({
-      fetchFn: evilRedirectFetch,
-      updatesDir: dir,
-      currentVersion: '1.0.0',
-      installKind: 'installer',
-      platform: 'win32',
-      arch: 'x64',
-      openPath: async () => undefined,
-      showItemInFolder: () => undefined,
-      openExternal: async () => undefined
-    })
-    const check = await svcEvil.checkForUpdates()
-    expect(check.releaseUrl).toBe('https://github.com/suirinx/cardstep/releases/latest')
-    await expect(svcEvil.downloadUpdate()).rejects.toMatchObject({ code: 'HTTPS_REQUIRED' })
-
-    // Allowed redirect hop + maxDownloadBytes cap
-    const capFetch = (async (input: string | URL | Request) => {
+    const timeoutCheckFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seenSignals.push(init?.signal)
       const url = String(input)
       if (url.endsWith('/releases/latest')) {
         return new Response(
@@ -862,29 +798,27 @@ describe('DeviceLockStore, SecurityGuard, Privacy Notifications & UpdateService'
       if (url.endsWith('SHA256SUMS.txt')) {
         return new Response(`${payloadHash}  CardStep-Setup-1.2.0.exe\n`, { status: 200 })
       }
-      if (url.startsWith('https://github.com/suirinx/cardstep/releases/download/')) {
-        return new Response(null, {
-          status: 302,
-          headers: { Location: 'https://objects.githubusercontent.com/cardstep/CardStep-Setup-1.2.0.exe' }
-        })
-      }
       return new Response(payload, { status: 200 })
     }) as typeof fetch
 
-    const svcCap = new UpdateService({
-      fetchFn: capFetch,
+    const svc = new UpdateService({
+      fetchFn: timeoutCheckFetch,
       updatesDir: dir,
       currentVersion: '1.0.0',
       installKind: 'installer',
       platform: 'win32',
       arch: 'x64',
-      maxDownloadBytes: 512,
       openPath: async () => undefined,
       showItemInFolder: () => undefined,
       openExternal: async () => undefined
     })
-    await svcCap.checkForUpdates()
-    await expect(svcCap.downloadUpdate()).rejects.toMatchObject({ code: 'INVALID_FILE' })
-    expect(fs.readdirSync(dir)).toEqual([])
+    const check = await svc.checkForUpdates()
+    expect(check.updateAvailable).toBe(true)
+    const dl = await svc.downloadUpdate()
+    expect(dl.verified).toBe(true)
+    expect(seenSignals).toHaveLength(3)
+    for (const sig of seenSignals) {
+      expect(sig).toBeInstanceOf(AbortSignal)
+    }
   })
 })

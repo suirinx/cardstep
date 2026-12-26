@@ -512,7 +512,6 @@ export const en: Dictionary = {
   'error.NETWORK_ERROR': 'Network error. Check your connection and server URL.',
   'error.AUTH_FAILED': 'Authentication failed. Check your username and password.',
   'error.REMOTE_BUSY': 'Remote server is temporarily busy. Try again shortly.',
-  'error.REMOTE_CONFLICT': 'Remote sync file changed after preview. Preview again before overwriting.',
   'error.NOT_CONFIGURED': 'Sync is not configured yet.',
   'error.OVERWRITE_CONFIRMATION_REQUIRED': 'Direct overwrite sync requires preview and explicit confirmation before executing.',
   'error.SECURE_STORAGE_UNAVAILABLE': 'OS secure credential storage is unavailable.',

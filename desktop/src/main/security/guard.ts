@@ -30,9 +30,6 @@ export function isTrustedFrameUrl(
     return false
   }
   if (parsed.protocol === 'file:') {
-    if (parsed.hostname !== '') {
-      return false
-    }
     const expectedUrl = pathToFileURL(path.resolve(opts.rendererHtmlPath))
     const actualNorm = parsed.pathname.toLowerCase()
     const expectedNorm = expectedUrl.pathname.toLowerCase()
@@ -47,25 +44,6 @@ export function isTrustedFrameUrl(
     }
   }
   return false
-}
-
-export interface IpcSenderFrameLike {
-  url?: string | null
-  parent?: unknown | null
-}
-
-/**
- * Validates that an IPC sender frame is the top-level trusted renderer frame
- * (`parent === null` and `isTrustedFrameUrl(url, opts) === true`).
- */
-export function isTrustedIpcSender(
-  senderFrame: IpcSenderFrameLike | undefined | null,
-  opts: TrustedOriginOptions
-): boolean {
-  if (!senderFrame || senderFrame.parent !== null) {
-    return false
-  }
-  return isTrustedFrameUrl(senderFrame.url, opts)
 }
 
 /** Strips sensitive digit sequences (last4, amounts, canary 8362517) from diagnostic log strings. */

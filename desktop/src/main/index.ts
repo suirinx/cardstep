@@ -268,7 +268,6 @@ async function createMainWindow(): Promise<BrowserWindow> {
       sandbox: true,
       webSecurity: true,
       allowRunningInsecureContent: false,
-      navigateOnDragDrop: false,
       spellcheck: false
     }
   })
@@ -277,11 +276,6 @@ async function createMainWindow(): Promise<BrowserWindow> {
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!devServerUrl || !targetUrl.startsWith(devServerUrl)) {
-      event.preventDefault()
-    }
-  })
-  win.webContents.on('will-redirect', (event, targetUrl) => {
     if (!devServerUrl || !targetUrl.startsWith(devServerUrl)) {
       event.preventDefault()
     }
@@ -586,15 +580,9 @@ async function bootApplication(): Promise<void> {
 
   if (app.isPackaged) {
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-      const cleanedHeaders: Record<string, string[]> = {}
-      for (const [k, v] of Object.entries(details.responseHeaders ?? {})) {
-        if (k.toLowerCase() !== 'content-security-policy') {
-          cleanedHeaders[k] = v
-        }
-      }
       callback({
         responseHeaders: {
-          ...cleanedHeaders,
+          ...details.responseHeaders,
           'Content-Security-Policy': [
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
           ]

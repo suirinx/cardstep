@@ -9,7 +9,6 @@ import { createCipheriv, createDecipheriv, hkdf, randomBytes, randomUUID, scrypt
 import { createReadStream, createWriteStream } from 'node:fs'
 import { open, rename, rm, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
-import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip, createGzip, gunzip, gzip } from 'node:zlib'
 import { promisify } from 'node:util'
@@ -71,17 +70,9 @@ export const IV_LEN = 12
 export const TAG_LEN = 16
 export const MAX_HEADER_LEN = 64 * 1024
 export const STREAM_CHUNK = 64 * 1024
-/** Upper bound on gunzipped sync JSON payloads (zip-bomb guard). */
+/** Upper bound on gunzipped sync payloads (zip-bomb guard). */
 export const MAX_SYNC_PLAINTEXT = 256 * 1024 * 1024
-/** Default upper bound on streaming `.csbackup` SQLite payloads (aligned across export & restore). */
-export const MAX_BACKUP_PLAINTEXT = 512 * 1024 * 1024
-/** Upper bound for explicitly requested controlled recovery of legacy oversized `.csbackup` files. */
-export const MAX_LEGACY_BACKUP_RECOVERY_PLAINTEXT = 2 * 1024 * 1024 * 1024
 const SCRYPT_MAXMEM = 64 * 1024 * 1024
-
-export function defaultMaxPlaintextForKind(kind: EnvelopeKind): number {
-  return kind === 'backup' ? MAX_BACKUP_PLAINTEXT : MAX_SYNC_PLAINTEXT
-}
 
 export interface EnvelopeHeaderV1 {
   v: 1
@@ -343,15 +334,8 @@ export async function encryptFile(
   srcPath: string,
   destPath: string,
   passphrase: string,
-  overrides?: EncryptOverrides,
-  maxPlaintext: number = defaultMaxPlaintextForKind(kind)
+  overrides?: EncryptOverrides
 ): Promise<{ bytes: number }> {
-  const { size: srcSize } = await stat(srcPath)
-  if (srcSize > maxPlaintext) {
-    throw invalid(
-      `Source payload (${srcSize} bytes) exceeds maximum allowed size (${maxPlaintext} bytes)`
-    )
-  }
   const { salt, iv, createdAt } = resolveParams(overrides)
   const key = await deriveEnvelopeKey(kind, passphrase, salt)
   const prefix = encodePrefix(kind, buildHeader(salt, iv, createdAt))
@@ -426,8 +410,7 @@ export async function decryptFile(
   kind: EnvelopeKind,
   srcPath: string,
   destPath: string,
-  passphrase: string,
-  maxPlaintext: number = defaultMaxPlaintextForKind(kind)
+  passphrase: string
 ): Promise<{ bytes: number; header: EnvelopeHeaderV1 }> {
   const prefix = await readFilePrefix(kind, srcPath)
   const key = await deriveEnvelopeKey(kind, passphrase, prefix.salt)
@@ -451,25 +434,12 @@ export async function decryptFile(
       throw err
     }
     try {
-      let decompressedBytes = 0
-      const byteLimiter = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          decompressedBytes += chunk.length
-          if (decompressedBytes > maxPlaintext) {
-            callback(invalid(`Decompressed payload exceeds ${maxPlaintext} byte limit`))
-            return
-          }
-          callback(null, chunk)
-        }
-      })
       await pipeline(
         createReadStream(tmpGz, { highWaterMark: STREAM_CHUNK }),
         createGunzip({ chunkSize: STREAM_CHUNK }),
-        byteLimiter,
         createWriteStream(tmpOut, { flags: 'wx', highWaterMark: STREAM_CHUNK })
       )
     } catch (err) {
-      if (isServiceError(err)) throw err
       throw invalid('Payload is not valid gzip', err)
     }
     const { size } = await stat(tmpOut)

@@ -196,14 +196,6 @@ describe('envelopeCrypto', () => {
     // Wrong passphrase must fail with BAD_PASSPHRASE and never create decFail.
     await expectErrorCode(decryptFile('backup', enc, decFail, 'wrong-passphrase'), 'BAD_PASSPHRASE')
     await expect(stat(decFail)).rejects.toThrow()
-
-    // Zip-bomb / decompressed size guard rejects payloads exceeding maxPlaintext and leaves no output.
-    const decBomb = join(dir, 'large.bomb-blocked.bin')
-    await expectErrorCode(
-      decryptFile('backup', enc, decBomb, 'stream-passphrase', 64 * 1024),
-      'INVALID_FILE'
-    )
-    await expect(stat(decBomb)).rejects.toThrow()
   })
 
   it('encryptSyncJson / decryptSyncJson round-trip JSON cleanly', async () => {

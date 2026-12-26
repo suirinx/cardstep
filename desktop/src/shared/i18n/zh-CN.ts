@@ -510,7 +510,6 @@ export const zhCN = {
   'error.NETWORK_ERROR': '网络连接失败，请检查网络或服务地址后重试',
   'error.AUTH_FAILED': '认证失败，请核对用户名与密码',
   'error.REMOTE_BUSY': '远端服务器暂时繁忙，请稍后再试',
-  'error.REMOTE_CONFLICT': '远端同步文件在预览后发生变化，请重新预览确认后再覆盖',
   'error.NOT_CONFIGURED': '尚未完成同步参数配置',
   'error.OVERWRITE_CONFIRMATION_REQUIRED': '覆盖同步需要经过预览与明确弹窗确认后方可执行',
   'error.SECURE_STORAGE_UNAVAILABLE': '系统安全凭据存储不可用，无法加密保存密码',

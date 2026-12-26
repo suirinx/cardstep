@@ -1,6 +1,5 @@
 // Encrypted WebDAV direct overwrite sync client (docs/CARDSTEP_V1_CONTRACT.md §5).
-// Uses two-step Preview + Confirmed Overwrite with version/ETag binding and automatic pre-overwrite backup on pull.
-import { createHash } from 'node:crypto'
+// Uses two-step Preview + Confirmed Overwrite with automatic pre-overwrite backup on pull.
 import { validateEnvelope } from '../../../shared/engine/syncMergeEngine'
 import {
   MIN_PASSPHRASE_LENGTH,
@@ -11,17 +10,13 @@ import {
 } from '../../../shared/types'
 import { decryptSyncJson, encryptSyncJson, isServiceError, ServiceError } from '../crypto/envelopeCrypto'
 import type { PreOverwriteBackupFn, SyncDataPort } from '../ports'
-import {
-  countEnvelope,
-  type RemoteVersionBinding,
-  type SyncOverwriteTokenStore
-} from './overwriteGuard'
+import { countEnvelope, type SyncOverwriteTokenStore } from './overwriteGuard'
 import { validateWebdavUrl, type WebdavCredentials } from './syncCredentialStore'
 
 export const WEBDAV_SYNC_OBJECT = 'cardstep-sync-v1.enc'
 const DEFAULT_MAX_RETRIES = 3
 const DEFAULT_BACKOFF_MS = 400
-const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 
 export type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
@@ -50,12 +45,8 @@ function resolveOptions(opts?: WebdavSyncOptions) {
     now: opts?.now ?? (() => new Date()),
     maxRetries: opts?.maxRetries ?? DEFAULT_MAX_RETRIES,
     baseBackoffMs: opts?.baseBackoffMs ?? DEFAULT_BACKOFF_MS,
-    timeoutMs: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    timeoutMs: opts?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
   }
-}
-
-function sha256Hex(buf: Buffer): string {
-  return createHash('sha256').update(buf).digest('hex')
 }
 
 function buildAuthHeaders(creds: Pick<WebdavCredentials, 'username' | 'password'>): Record<string, string> {
@@ -127,10 +118,11 @@ async function requestWithRetry(
   }
 }
 
-async function decodeRemoteBytes(
-  body: Buffer,
+async function decodeRemoteResponse(
+  res: Response,
   passphrase: string
 ): Promise<CardStepSyncEnvelopeV1> {
+  const body = Buffer.from(await res.arrayBuffer())
   const raw = await decryptSyncJson(body, passphrase)
   try {
     return validateEnvelope(raw)
@@ -140,60 +132,6 @@ async function decodeRemoteBytes(
       'INVALID_FILE',
       err instanceof Error ? err.message : 'Remote sync envelope is invalid',
       { cause: err }
-    )
-  }
-}
-
-function normalizeHeader(res: Response, name: string): string | null {
-  const val = res.headers.get(name)?.trim()
-  return val && val.length > 0 ? val : null
-}
-
-/** RFC 9110 §8.8.3: Only strong ETags (not starting with `W/`) are valid for conditional `If-Match` PUTs. */
-export function isStrongEtag(etag: string | null | undefined): etag is string {
-  if (!etag) return false
-  const trimmed = etag.trim()
-  return trimmed.length > 0 && !trimmed.startsWith('W/') && !trimmed.startsWith('w/')
-}
-
-const WEBDAV_LOCK_BODY = `<?xml version="1.0" encoding="utf-8" ?>
-<D:lockinfo xmlns:D="DAV:">
-  <D:lockscope><D:exclusive/></D:lockscope>
-  <D:locktype><D:write/></D:locktype>
-</D:lockinfo>`
-
-function extractLockToken(res: Response, xmlBody: string): string | null {
-  const hdr = normalizeHeader(res, 'lock-token')
-  if (hdr) {
-    const cleaned = hdr.replace(/^<|>$/g, '').trim()
-    if (cleaned.length > 0) return cleaned
-  }
-  const m = /<(?:[A-Za-z0-9_-]+:)?href>\s*([^<\s]+)\s*<\/(?:[A-Za-z0-9_-]+:)?href>/i.exec(xmlBody)
-  return m && m[1] ? m[1].trim() : null
-}
-
-function assertVersionMatches(
-  expected: RemoteVersionBinding | undefined,
-  actual: { exists: boolean; etag: string | null; contentSha256: string | null }
-): void {
-  if (!expected) return
-  if (expected.remoteExists !== actual.exists) {
-    throw new ServiceError(
-      'REMOTE_CONFLICT',
-      'Remote WebDAV file existence changed since preview; preview again before overwriting'
-    )
-  }
-  if (!expected.remoteExists) return
-  if (expected.etag && actual.etag && expected.etag !== actual.etag) {
-    throw new ServiceError(
-      'REMOTE_CONFLICT',
-      'Remote WebDAV ETag changed since preview; preview again before overwriting'
-    )
-  }
-  if (expected.contentSha256 && actual.contentSha256 && expected.contentSha256 !== actual.contentSha256) {
-    throw new ServiceError(
-      'REMOTE_CONFLICT',
-      'Remote WebDAV content changed since preview; preview again before overwriting'
     )
   }
 }
@@ -269,26 +207,13 @@ export async function previewWebdavOverwrite(
   let remoteExists = false
   let remoteExportedAt: string | null = null
   let remoteCounts: ReturnType<typeof countEnvelope> | null = null
-  let remoteVersion: RemoteVersionBinding = {
-    remoteExists: false,
-    etag: null,
-    lastModified: null,
-    contentSha256: null
-  }
 
   if (getRes.status === 404) {
     remoteExists = false
   } else if (getRes.status === 200) {
     remoteExists = true
-    const rawBody = Buffer.from(await getRes.arrayBuffer())
-    remoteVersion = {
-      remoteExists: true,
-      etag: normalizeHeader(getRes, 'etag'),
-      lastModified: normalizeHeader(getRes, 'last-modified'),
-      contentSha256: sha256Hex(rawBody)
-    }
     try {
-      const remoteEnv = await decodeRemoteBytes(rawBody, creds.passphrase)
+      const remoteEnv = await decodeRemoteResponse(getRes, creds.passphrase)
       remoteExportedAt = remoteEnv.exportedAt
       remoteCounts = countEnvelope(remoteEnv)
     } catch (err) {
@@ -304,8 +229,7 @@ export async function previewWebdavOverwrite(
   const previewToken = tokenStore.issue({
     transport: 'webdav',
     direction,
-    targetKey: objUrl,
-    remoteVersion
+    targetKey: objUrl
   })
 
   return {
@@ -348,7 +272,7 @@ export async function executeWebdavOverwrite(
     )
   }
 
-  const consumedToken = tokenStore.consume({
+  tokenStore.consume({
     transport: 'webdav',
     direction: params.direction,
     targetKey: objUrl,
@@ -358,133 +282,38 @@ export async function executeWebdavOverwrite(
 
   const resolved = resolveOptions(opts)
   const authHeaders = buildAuthHeaders(creds)
-  const boundVersion = consumedToken.remoteVersion
 
   if (params.direction === 'push_overwrite') {
-    const putHeaders: Record<string, string> = {
-      ...authHeaders,
-      'Content-Type': 'application/octet-stream'
-    }
-    let acquiredLockToken: string | null = null
-
-    try {
-      if (boundVersion) {
-        if (!boundVersion.remoteExists) {
-          // Guard creation against concurrent upload by another device.
-          putHeaders['If-None-Match'] = '*'
-          const verifyRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
-          if (verifyRes.status === 200) {
-            throw new ServiceError(
-              'REMOTE_CONFLICT',
-              'Remote WebDAV file was created after preview; preview again before overwriting'
-            )
-          }
-          if (verifyRes.status !== 404) {
-            throw new ServiceError('NETWORK_ERROR', `WebDAV pre-overwrite check failed with HTTP ${verifyRes.status}`)
-          }
-        } else if (isStrongEtag(boundVersion.etag)) {
-          // Atomic conditional overwrite via strong ETag.
-          putHeaders['If-Match'] = boundVersion.etag
-        } else {
-          // P1-04: Remote exists without a strong ETag (missing or weak W/ ETag).
-          // NEVER fall back to an unsafe unconditional PUT! Acquire an exclusive RFC 4918 LOCK
-          // and re-verify the remote hash under lock, or fail closed if LOCK is unavailable.
-          const lockRes = await requestWithRetry(
-            objUrl,
-            {
-              method: 'LOCK',
-              headers: {
-                ...authHeaders,
-                Depth: '0',
-                Timeout: 'Second-60',
-                'Content-Type': 'application/xml; charset=utf-8'
-              },
-              body: WEBDAV_LOCK_BODY
-            },
-            resolved
-          )
-          if (lockRes.status < 200 || lockRes.status >= 300) {
-            throw new ServiceError(
-              'REMOTE_CONFLICT',
-              'Remote WebDAV server did not provide a strong ETag or exclusive LOCK; refusing unsafe unconditional overwrite'
-            )
-          }
-          const lockXml = await lockRes.text()
-          const lockToken = extractLockToken(lockRes, lockXml)
-          if (!lockToken) {
-            throw new ServiceError(
-              'REMOTE_CONFLICT',
-              'Remote WebDAV LOCK response omitted Lock-Token; refusing unsafe unconditional overwrite'
-            )
-          }
-          acquiredLockToken = lockToken
-          putHeaders['If'] = `(<${lockToken}>)`
-
-          const verifyRes = await requestWithRetry(objUrl, { method: 'GET', headers: authHeaders }, resolved)
-          if (verifyRes.status === 404) {
-            assertVersionMatches(boundVersion, { exists: false, etag: null, contentSha256: null })
-          } else if (verifyRes.status === 200) {
-            const currentBuf = Buffer.from(await verifyRes.arrayBuffer())
-            assertVersionMatches(boundVersion, {
-              exists: true,
-              etag: normalizeHeader(verifyRes, 'etag'),
-              contentSha256: sha256Hex(currentBuf)
-            })
-          } else {
-            throw new ServiceError('NETWORK_ERROR', `WebDAV locked re-verification failed with HTTP ${verifyRes.status}`)
-          }
-        }
-      }
-
-      const local = port.exportEnvelope()
-      const encrypted = await encryptSyncJson(local, creds.passphrase)
-      const putRes = await requestWithRetry(
-        objUrl,
-        {
-          method: 'PUT',
-          headers: putHeaders,
-          body: new Uint8Array(encrypted)
+    const local = port.exportEnvelope()
+    const encrypted = await encryptSyncJson(local, creds.passphrase)
+    const putRes = await requestWithRetry(
+      objUrl,
+      {
+        method: 'PUT',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/octet-stream'
         },
-        resolved
-      )
+        body: new Uint8Array(encrypted)
+      },
+      resolved
+    )
 
-      if (putRes.status === 412) {
-        throw new ServiceError(
-          'REMOTE_CONFLICT',
-          'Remote WebDAV file changed since preview (HTTP 412); preview again before overwriting'
-        )
-      }
-
-      if (putRes.status === 200 || putRes.status === 201 || putRes.status === 204) {
-        return {
-          pulled: false,
-          pushed: true,
-          direction: 'push_overwrite',
-          cards: local.cards.length,
-          transactions: local.transactions.length,
-          statements: local.statements.length,
-          installments: local.installments.length,
-          backupFileName: null,
-          finishedAt: resolved.now().toISOString()
-        }
-      }
-
-      throw new ServiceError('NETWORK_ERROR', `WebDAV PUT failed with HTTP ${putRes.status}`)
-    } finally {
-      if (acquiredLockToken) {
-        await requestWithRetry(
-          objUrl,
-          {
-            method: 'UNLOCK',
-            headers: {
-              ...authHeaders,
-              'Lock-Token': `<${acquiredLockToken}>`
-            }
-          },
-          resolved
-        ).catch(() => undefined)
+    if (putRes.status === 200 || putRes.status === 201 || putRes.status === 204) {
+      return {
+        pulled: false,
+        pushed: true,
+        direction: 'push_overwrite',
+        cards: local.cards.length,
+        transactions: local.transactions.length,
+        statements: local.statements.length,
+        installments: local.installments.length,
+        backupFileName: null,
+        finishedAt: resolved.now().toISOString()
       }
     }
+
+    throw new ServiceError('NETWORK_ERROR', `WebDAV PUT failed with HTTP ${putRes.status}`)
   }
 
   // pull_overwrite
@@ -496,13 +325,7 @@ export async function executeWebdavOverwrite(
     throw new ServiceError('NETWORK_ERROR', `WebDAV GET failed with HTTP ${getRes.status}`)
   }
 
-  const rawBody = Buffer.from(await getRes.arrayBuffer())
-  assertVersionMatches(boundVersion, {
-    exists: true,
-    etag: normalizeHeader(getRes, 'etag'),
-    contentSha256: sha256Hex(rawBody)
-  })
-  const remoteEnv = await decodeRemoteBytes(rawBody, creds.passphrase)
+  const remoteEnv = await decodeRemoteResponse(getRes, creds.passphrase)
   const backup = createBackup()
   port.replaceAllFromEnvelope(remoteEnv)
 

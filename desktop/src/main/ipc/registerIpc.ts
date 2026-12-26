@@ -7,7 +7,7 @@ import { localToday } from '../../shared/engine/dates'
 import { APP_VERSION, type BootstrapInfo, type LanSessionStatus } from '../../shared/types'
 import { AppError, type SqliteEngine } from '../db/sqliteEngine'
 import type { CardStepRepository } from '../db/repository'
-import { isTrustedIpcSender, type SecurityGuard, type TrustedOriginOptions } from '../security/guard'
+import { isTrustedFrameUrl, type SecurityGuard, type TrustedOriginOptions } from '../security/guard'
 import type { ReminderScheduler } from '../services/reminders/reminderScheduler'
 import type { PreOverwriteBackupResult } from '../services/ports'
 import type { LanSyncServer } from '../services/sync/lanSync'
@@ -109,7 +109,7 @@ export function registerIpcHandlers(deps: IpcRuntimeDeps): () => void {
     registeredChannels.push(channel)
     ipcMain.handle(channel, async (event, arg): Promise<Result<T>> => {
       try {
-        if (!isTrustedIpcSender(event.senderFrame, originOpts)) {
+        if (!isTrustedFrameUrl(event.senderFrame?.url, originOpts)) {
           return { ok: false, code: 'AUTH_FAILED', message: 'Untrusted IPC sender frame' }
         }
         if (!opts.allowWhenLocked) {
@@ -128,7 +128,7 @@ export function registerIpcHandlers(deps: IpcRuntimeDeps): () => void {
 
   // Activity heartbeat (fire-and-forget)
   const activityListener = (event: Electron.IpcMainEvent): void => {
-    if (!isTrustedIpcSender(event.senderFrame, originOpts)) return
+    if (!isTrustedFrameUrl(event.senderFrame?.url, originOpts)) return
     guard.recordActivity()
   }
   ipcMain.on(IPC_CHANNELS.reportActivity, activityListener)
